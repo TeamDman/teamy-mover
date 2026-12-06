@@ -1,6 +1,8 @@
 use crate::cli::output::CliOutput;
 use crate::reconcile::DestinationPath;
 use crate::reconcile::ExcludePrefix;
+use crate::reconcile::ExistingFileWriteMode;
+use crate::reconcile::MissingFileWriteMode;
 use crate::reconcile::OraclePath;
 use crate::reconcile::PlanFilePath;
 use crate::reconcile::PreservationPolicy;
@@ -8,7 +10,7 @@ use crate::reconcile::QuarantineConfig;
 use crate::reconcile::QuarantineMode;
 use crate::reconcile::QuarantinePath;
 use crate::reconcile::ReconcilePlanRequest;
-use crate::reconcile::WriteMode;
+use crate::reconcile::WritePolicy;
 use arbitrary::Arbitrary;
 use eyre::bail;
 use facet::Facet;
@@ -38,9 +40,13 @@ pub struct ReconcilePlanArgs {
     #[facet(args::named, default)]
     pub quarantine_mode: Option<QuarantineMode>,
 
-    /// How oracle bytes are written during apply (temp-rename or in-place-patch).
+    /// How missing destination files are created during apply (temp-rename or direct-create).
     #[facet(args::named, default)]
-    pub write_mode: WriteMode,
+    pub missing_write_mode: MissingFileWriteMode,
+
+    /// How existing differing destination files are updated during apply (in-place-patch or temp-rename).
+    #[facet(args::named, default)]
+    pub existing_write_mode: ExistingFileWriteMode,
 
     /// Do not compare or replicate file created/modified timestamps (preserved by default).
     #[facet(args::named, default)]
@@ -85,7 +91,10 @@ impl ReconcilePlanArgs {
             destination_root: DestinationPath::new(self.destination_root),
             plan_file: PlanFilePath::new(self.plan_file),
             quarantine,
-            write_mode: self.write_mode,
+            write_policy: WritePolicy {
+                missing: self.missing_write_mode,
+                existing: self.existing_write_mode,
+            },
             preservation: PreservationPolicy {
                 timestamps: !self.skip_timestamps,
                 attributes: !self.skip_attributes,

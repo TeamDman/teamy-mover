@@ -1,9 +1,10 @@
 use crate::cli::output::CliOutput;
+use crate::reconcile::ExistingFileWriteMode;
+use crate::reconcile::MissingFileWriteMode;
 use crate::reconcile::PlanFilePath;
 use crate::reconcile::QuarantineMode;
 use crate::reconcile::ReconcileApplyRequest;
 use crate::reconcile::StateFilePath;
-use crate::reconcile::WriteMode;
 use arbitrary::Arbitrary;
 use facet::Facet;
 use figue as args;
@@ -32,9 +33,13 @@ pub struct ReconcileApplyArgs {
     #[facet(args::named, default)]
     pub quarantine_mode: Option<QuarantineMode>,
 
-    /// Override the plan's write mode at runtime (temp-rename or in-place-patch).
+    /// Override the plan's missing-file write mode at runtime (temp-rename or direct-create).
     #[facet(args::named, default)]
-    pub write_mode: Option<WriteMode>,
+    pub missing_write_mode: Option<MissingFileWriteMode>,
+
+    /// Override the plan's existing-file write mode at runtime (in-place-patch or temp-rename).
+    #[facet(args::named, default)]
+    pub existing_write_mode: Option<ExistingFileWriteMode>,
 }
 
 impl ReconcileApplyArgs {
@@ -50,7 +55,8 @@ impl ReconcileApplyArgs {
             only_missing: self.only_missing,
             fail_fast: self.fail_fast,
             quarantine_mode_override: self.quarantine_mode,
-            write_mode_override: self.write_mode,
+            missing_write_mode_override: self.missing_write_mode,
+            existing_write_mode_override: self.existing_write_mode,
         }
     }
 

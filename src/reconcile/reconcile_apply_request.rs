@@ -1,9 +1,11 @@
 use super::destination_path::DestinationPath;
+use super::existing_file_write_mode::ExistingFileWriteMode;
 use super::file_byte_compare_request::FileByteCompareRequest;
 use super::file_byte_compare_request::FileByteCompareResult;
 use super::file_metadata_snapshot::FileMetadataSnapshot;
 use super::file_metadata_snapshot::named_streams_differ;
 use super::file_metadata_snapshot::sync_named_streams;
+use super::missing_file_write_mode::MissingFileWriteMode;
 use super::oracle_path::OraclePath;
 use super::plan_file_path::PlanFilePath;
 use super::preservation_policy::PreservationPolicy;
@@ -15,12 +17,12 @@ use super::reconcile_apply_state_v1::ReconcileApplyStateV1;
 use super::reconcile_entry::ReconcileEntry;
 use super::reconcile_entry_id::ReconcileEntryId;
 use super::reconcile_failure::ReconcileFailure;
-use super::reconcile_plan_v1::ReconcilePlanV1;
+use super::reconcile_plan_v2::ReconcilePlanV2;
 use super::reconcile_progress_tracker::ReconcileProgressTracker;
 use super::relative_path::RelativePath;
 use super::state_file_path::StateFilePath;
 use super::write_mode::WriteMetrics;
-use super::write_mode::WriteMode;
+use super::write_policy::WritePolicy;
 use eyre::Context;
 use eyre::Result;
 use eyre::bail;
@@ -35,7 +37,7 @@ use tokio::task::JoinSet;
 const CHECKPOINT_BATCH_SIZE: u64 = 256;
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(2);
 
-/// Serializable domain request to apply a saved v1 reconcile plan with resumable checkpoints.
+/// Serializable domain request to apply a saved v2 reconcile plan with resumable checkpoints.
 #[derive(Facet, Clone, Debug, PartialEq, Eq)]
 #[facet(deny_unknown_fields)]
 pub struct ReconcileApplyRequest {
@@ -46,14 +48,16 @@ pub struct ReconcileApplyRequest {
     #[facet(default)]
     pub quarantine_mode_override: Option<QuarantineMode>,
     #[facet(default)]
-    pub write_mode_override: Option<WriteMode>,
+    pub missing_write_mode_override: Option<MissingFileWriteMode>,
+    #[facet(default)]
+    pub existing_write_mode_override: Option<ExistingFileWriteMode>,
 }
 
 struct ApplyContext {
     oracle_root: OraclePath,
     destination_root: DestinationPath,
     quarantine: QuarantineConfig,
-    write_mode: WriteMode,
+    write_policy: WritePolicy,
     preservation: PreservationPolicy,
 }
 
@@ -107,7 +111,7 @@ impl ReconcileApplyRequest {
         &self,
         cancellation_scope: &CancellationScope,
     ) -> Result<ReconcileApplyReport> {
-        let plan = ReconcilePlanV1::load(&self.plan_file)?;
+        let plan = ReconcilePlanV2::load(&self.plan_file)?;
         let mut state = ReconcileApplyStateV1::load_or_init(&self.state_file, &self.plan_file)?;
         let mut completed_set: HashSet<ReconcileEntryId> =
             state.completed_ids.iter().copied().collect();
@@ -116,11 +120,19 @@ impl ReconcileApplyRequest {
         let quarantine = plan
             .quarantine
             .with_mode_override(self.quarantine_mode_override)?;
+        let write_policy = WritePolicy {
+            missing: self
+                .missing_write_mode_override
+                .unwrap_or(plan.write_policy.missing),
+            existing: self
+                .existing_write_mode_override
+                .unwrap_or(plan.write_policy.existing),
+        };
         let ctx = Arc::new(ApplyContext {
             oracle_root: plan.oracle_root,
             destination_root: plan.destination_root,
             quarantine,
-            write_mode: self.write_mode_override.unwrap_or(plan.write_mode),
+            write_policy,
             preservation: plan.preservation,
         });
         let mut counters = ApplyCounters::default();
@@ -392,8 +404,12 @@ fn apply_single_entry(
             &entry.relative_path,
             cancellation_scope,
         )?;
-        ctx.write_mode
-            .write_from_oracle(&oracle, &destination, cancellation_scope)?
+        ctx.write_policy.write_for_action(
+            entry.action,
+            &oracle,
+            &destination,
+            cancellation_scope,
+        )?
     };
 
     if ctx.preservation.streams {

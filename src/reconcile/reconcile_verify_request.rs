@@ -9,7 +9,7 @@ use super::preservation_policy::PreservationPolicy;
 use super::reconcile_action::ReconcileAction;
 use super::reconcile_entry::ReconcileEntry;
 use super::reconcile_failure::ReconcileFailure;
-use super::reconcile_plan_v1::ReconcilePlanV1;
+use super::reconcile_plan_v2::ReconcilePlanV2;
 use super::reconcile_progress_tracker::ReconcileProgressTracker;
 use super::reconcile_verify_report::ReconcileVerifyReport;
 use super::verify_mismatch::VerifyMismatch;
@@ -56,7 +56,7 @@ impl ReconcileVerifyRequest {
         &self,
         cancellation_scope: &CancellationScope,
     ) -> Result<ReconcileVerifyReport> {
-        let plan = ReconcilePlanV1::load(&self.plan_file)?;
+        let plan = ReconcilePlanV2::load(&self.plan_file)?;
         let shared = Arc::new(SharedVerifyConfig {
             oracle_root: plan.oracle_root,
             destination_root: plan.destination_root,

@@ -115,7 +115,19 @@ pub fn copy_file_verified(
     }
 }
 
-fn write_via_temp_rename(
+pub(crate) fn write_direct_create(
+    oracle: &OraclePath,
+    destination: &DestinationPath,
+    cancellation_scope: &CancellationScope,
+) -> Result<WriteMetrics> {
+    let bytes_written = copy_file_verified(oracle, destination, cancellation_scope)?;
+    Ok(WriteMetrics {
+        bytes_written,
+        bytes_skipped_equal: 0,
+    })
+}
+
+pub(crate) fn write_via_temp_rename(
     oracle: &OraclePath,
     destination: &DestinationPath,
     cancellation_scope: &CancellationScope,
@@ -175,7 +187,7 @@ fn write_via_temp_rename(
     })
 }
 
-fn write_in_place_patch(
+pub(crate) fn write_in_place_patch(
     oracle: &OraclePath,
     destination: &DestinationPath,
     cancellation_scope: &CancellationScope,

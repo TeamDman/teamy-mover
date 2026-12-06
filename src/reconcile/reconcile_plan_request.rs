@@ -13,12 +13,12 @@ use super::reconcile_entry::ReconcileEntry;
 use super::reconcile_entry_id::ReconcileEntryId;
 use super::reconcile_plan_report::ReconcilePlanReport;
 use super::reconcile_plan_summary::ReconcilePlanSummary;
-use super::reconcile_plan_v1::RECONCILE_PLAN_V1;
-use super::reconcile_plan_v1::ReconcilePlanV1;
+use super::reconcile_plan_v2::RECONCILE_PLAN_V2;
+use super::reconcile_plan_v2::ReconcilePlanV2;
 use super::reconcile_progress_tracker::ReconcileProgressTracker;
 use super::reconcile_timestamp::ReconcileTimestamp;
 use super::relative_path::RelativePath;
-use super::write_mode::WriteMode;
+use super::write_policy::WritePolicy;
 use eyre::Context;
 use eyre::Result;
 use eyre::bail;
@@ -37,7 +37,7 @@ pub struct ReconcilePlanRequest {
     pub destination_root: DestinationPath,
     pub plan_file: PlanFilePath,
     pub quarantine: QuarantineConfig,
-    pub write_mode: WriteMode,
+    pub write_policy: WritePolicy,
     pub preservation: PreservationPolicy,
     pub exclude_prefixes: Vec<ExcludePrefix>,
 }
@@ -165,13 +165,13 @@ impl ReconcilePlanRequest {
             );
         }
 
-        let plan = ReconcilePlanV1 {
-            version: RECONCILE_PLAN_V1,
+        let plan = ReconcilePlanV2 {
+            version: RECONCILE_PLAN_V2,
             created_at: ReconcileTimestamp::now(),
             oracle_root,
             destination_root,
             quarantine: self.quarantine.clone(),
-            write_mode: self.write_mode,
+            write_policy: self.write_policy,
             preservation: self.preservation,
             exclude_prefixes: self.exclude_prefixes.clone(),
             skipped_symlinks: skipped_symlinks.clone(),
@@ -185,7 +185,7 @@ impl ReconcilePlanRequest {
             oracle_root: plan.oracle_root,
             destination_root: plan.destination_root,
             quarantine: plan.quarantine,
-            write_mode: plan.write_mode,
+            write_policy: plan.write_policy,
             preservation: plan.preservation,
             summary,
             differing_preview,

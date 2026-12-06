@@ -2,18 +2,26 @@ use std::fs;
 use teamy_cancellation::CancellationToken;
 use teamy_mover::reconcile::DestinationPath;
 use teamy_mover::reconcile::ExcludePrefix;
+use teamy_mover::reconcile::ExistingFileWriteMode;
+use teamy_mover::reconcile::MissingFileWriteMode;
 use teamy_mover::reconcile::OraclePath;
 use teamy_mover::reconcile::PlanFilePath;
 use teamy_mover::reconcile::PreservationPolicy;
 use teamy_mover::reconcile::QuarantineConfig;
 use teamy_mover::reconcile::QuarantineMode;
 use teamy_mover::reconcile::QuarantinePath;
+use teamy_mover::reconcile::RECONCILE_PLAN_V1;
+use teamy_mover::reconcile::RECONCILE_PLAN_V2;
 use teamy_mover::reconcile::ReconcileApplyRequest;
 use teamy_mover::reconcile::ReconcileFailure;
 use teamy_mover::reconcile::ReconcilePlanRequest;
+use teamy_mover::reconcile::ReconcilePlanV1;
+use teamy_mover::reconcile::ReconcilePlanV2;
+use teamy_mover::reconcile::ReconcileUpgradeRequest;
 use teamy_mover::reconcile::ReconcileVerifyRequest;
 use teamy_mover::reconcile::StateFilePath;
 use teamy_mover::reconcile::WriteMode;
+use teamy_mover::reconcile::WritePolicy;
 use tempfile::TempDir;
 
 #[test]
@@ -61,7 +69,10 @@ fn reconcile_plan_apply_quarantine_and_verify_end_to_end() {
                     root: QuarantinePath::from_path(&quarantine),
                     mode: QuarantineMode::Copy,
                 },
-                write_mode: WriteMode::TempRename,
+                write_policy: WritePolicy {
+                    missing: MissingFileWriteMode::TempRename,
+                    existing: ExistingFileWriteMode::TempRename,
+                },
                 preservation: PreservationPolicy {
                     timestamps: false,
                     attributes: false,
@@ -83,7 +94,8 @@ fn reconcile_plan_apply_quarantine_and_verify_end_to_end() {
                 only_missing: true,
                 fail_fast: true,
                 quarantine_mode_override: None,
-                write_mode_override: None,
+                missing_write_mode_override: None,
+                existing_write_mode_override: None,
             }
             .execute(&scope)?;
             assert_eq!(first_apply.applied_this_run, 1);
@@ -95,7 +107,8 @@ fn reconcile_plan_apply_quarantine_and_verify_end_to_end() {
                 only_missing: false,
                 fail_fast: true,
                 quarantine_mode_override: None,
-                write_mode_override: None,
+                missing_write_mode_override: None,
+                existing_write_mode_override: None,
             }
             .execute(&scope)?;
             assert_eq!(second_apply.resumed_already_completed, 1);
@@ -161,7 +174,10 @@ fn reconcile_in_place_patch_skips_equal_chunks() {
                     root: QuarantinePath::from_path(&quarantine),
                     mode: QuarantineMode::Copy,
                 },
-                write_mode: WriteMode::InPlacePatch,
+                write_policy: WritePolicy {
+                    missing: MissingFileWriteMode::TempRename,
+                    existing: ExistingFileWriteMode::InPlacePatch,
+                },
                 preservation: PreservationPolicy::default(),
                 exclude_prefixes: Vec::new(),
             }
@@ -173,7 +189,8 @@ fn reconcile_in_place_patch_skips_equal_chunks() {
                 only_missing: false,
                 fail_fast: true,
                 quarantine_mode_override: None,
-                write_mode_override: None,
+                missing_write_mode_override: None,
+                existing_write_mode_override: None,
             }
             .execute(&scope)?;
 
@@ -241,7 +258,10 @@ fn reconcile_replicates_timestamps_attributes_and_alternate_data_streams() {
                 destination_root: DestinationPath::from_path(&dest),
                 plan_file: PlanFilePath::from_path(&plan_file),
                 quarantine: QuarantineConfig::Disabled,
-                write_mode: WriteMode::TempRename,
+                write_policy: WritePolicy {
+                    missing: MissingFileWriteMode::TempRename,
+                    existing: ExistingFileWriteMode::TempRename,
+                },
                 preservation: PreservationPolicy::default(),
                 exclude_prefixes: Vec::new(),
             }
@@ -256,7 +276,8 @@ fn reconcile_replicates_timestamps_attributes_and_alternate_data_streams() {
                 only_missing: false,
                 fail_fast: true,
                 quarantine_mode_override: None,
-                write_mode_override: None,
+                missing_write_mode_override: None,
+                existing_write_mode_override: None,
             }
             .execute(&scope)?;
             assert_eq!(apply.applied_this_run, 1);
@@ -275,6 +296,130 @@ fn reconcile_replicates_timestamps_attributes_and_alternate_data_streams() {
             .execute(&scope)?;
             assert!(verify.all_verified);
             assert_eq!(verify.verified_identical, 1);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn reconcile_upgrade_v1_plan_to_v2_and_update_write_policy() {
+    let dir = TempDir::new().unwrap();
+    let oracle = dir.path().join("oracle");
+    let dest = dir.path().join("dest");
+    let quarantine = dir.path().join("quarantine");
+    let plan_file = dir.path().join("legacy-v1.plan.json");
+    let state_file = dir.path().join("legacy-v1.state.json");
+
+    fs::create_dir_all(&oracle).unwrap();
+    fs::create_dir_all(&dest).unwrap();
+
+    fs::write(oracle.join("new.txt"), b"brand new file").unwrap();
+    let mut oracle_big = vec![0xAA_u8; 2 * 1024 * 1024];
+    let mut dest_big = vec![0xAA_u8; 2 * 1024 * 1024];
+    for byte in &mut oracle_big[1024 * 1024..] {
+        *byte = 0xBB;
+    }
+    for byte in &mut dest_big[1024 * 1024..] {
+        *byte = 0xCC;
+    }
+    fs::write(oracle.join("existing.bin"), &oracle_big).unwrap();
+    fs::write(dest.join("existing.bin"), &dest_big).unwrap();
+
+    let plan_path = PlanFilePath::from_path(&plan_file);
+    let token = CancellationToken::new();
+    token
+        .with_scope(|scope| -> eyre::Result<()> {
+            ReconcilePlanRequest {
+                oracle_root: OraclePath::from_path(&oracle),
+                destination_root: DestinationPath::from_path(&dest),
+                plan_file: plan_path.clone(),
+                quarantine: QuarantineConfig::Enabled {
+                    root: QuarantinePath::from_path(&quarantine),
+                    mode: QuarantineMode::Copy,
+                },
+                write_policy: WritePolicy {
+                    missing: MissingFileWriteMode::TempRename,
+                    existing: ExistingFileWriteMode::TempRename,
+                },
+                preservation: PreservationPolicy {
+                    timestamps: false,
+                    attributes: false,
+                    streams: false,
+                },
+                exclude_prefixes: Vec::new(),
+            }
+            .execute(&scope)?;
+
+            // Downgrade the freshly planned v2 file into a v1 persisted plan to exercise upgrade.
+            let generated_v2 = ReconcilePlanV2::load(&plan_path)?;
+            let v1 = ReconcilePlanV1 {
+                version: RECONCILE_PLAN_V1,
+                created_at: generated_v2.created_at,
+                oracle_root: generated_v2.oracle_root,
+                destination_root: generated_v2.destination_root,
+                quarantine: generated_v2.quarantine,
+                write_mode: WriteMode::TempRename,
+                preservation: generated_v2.preservation,
+                exclude_prefixes: generated_v2.exclude_prefixes,
+                skipped_symlinks: generated_v2.skipped_symlinks,
+                summary: generated_v2.summary,
+                entries: generated_v2.entries,
+            };
+            v1.save_atomic(&plan_path)?;
+
+            let apply_v1_err = ReconcileApplyRequest {
+                plan_file: plan_path.clone(),
+                state_file: StateFilePath::from_path(&state_file),
+                only_missing: false,
+                fail_fast: true,
+                quarantine_mode_override: None,
+                missing_write_mode_override: None,
+                existing_write_mode_override: None,
+            }
+            .execute(&scope)
+            .expect_err("v1 plan must fail closed during apply until upgraded");
+            assert!(format!("{apply_v1_err:#}").contains("reconcile upgrade"));
+
+            let upgrade_report = ReconcileUpgradeRequest {
+                plan_file: plan_path.clone(),
+                output_plan_file: plan_path.clone(),
+                missing_write_mode: Some(MissingFileWriteMode::TempRename),
+                existing_write_mode: Some(ExistingFileWriteMode::InPlacePatch),
+                quarantine_mode: None,
+            }
+            .execute()?;
+            assert_eq!(upgrade_report.previous_version, RECONCILE_PLAN_V1);
+            assert_eq!(upgrade_report.new_version, RECONCILE_PLAN_V2);
+            assert_eq!(
+                upgrade_report.write_policy,
+                WritePolicy {
+                    missing: MissingFileWriteMode::TempRename,
+                    existing: ExistingFileWriteMode::InPlacePatch,
+                }
+            );
+            assert_eq!(upgrade_report.entry_count, 2);
+
+            let apply = ReconcileApplyRequest {
+                plan_file: plan_path.clone(),
+                state_file: StateFilePath::from_path(&state_file),
+                only_missing: false,
+                fail_fast: true,
+                quarantine_mode_override: None,
+                missing_write_mode_override: None,
+                existing_write_mode_override: None,
+            }
+            .execute(&scope)?;
+            assert_eq!(apply.applied_this_run, 2);
+            assert_eq!(apply.quarantined_this_run, 1);
+            assert_eq!(apply.bytes_skipped_equal_in_place, 1024 * 1024);
+            assert_eq!(apply.bytes_written_this_run, 14 + (1024 * 1024));
+
+            let verify = ReconcileVerifyRequest {
+                plan_file: plan_path,
+            }
+            .execute(&scope)?;
+            assert!(verify.all_verified);
+            assert_eq!(verify.verified_identical, 2);
             Ok(())
         })
         .unwrap();

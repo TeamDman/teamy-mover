@@ -5,7 +5,7 @@ use super::preservation_policy::PreservationPolicy;
 use super::quarantine_config::QuarantineConfig;
 use super::reconcile_plan_summary::ReconcilePlanSummary;
 use super::relative_path::RelativePath;
-use super::write_mode::WriteMode;
+use super::write_policy::WritePolicy;
 use facet::Facet;
 
 /// Summary report emitted by `reconcile plan`.
@@ -15,7 +15,7 @@ pub struct ReconcilePlanReport {
     pub oracle_root: OraclePath,
     pub destination_root: DestinationPath,
     pub quarantine: QuarantineConfig,
-    pub write_mode: WriteMode,
+    pub write_policy: WritePolicy,
     pub preservation: PreservationPolicy,
     pub summary: ReconcilePlanSummary,
     pub differing_preview: Vec<RelativePath>,
