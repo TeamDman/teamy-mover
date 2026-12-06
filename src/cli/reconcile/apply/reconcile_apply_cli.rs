@@ -5,6 +5,7 @@ use crate::reconcile::PlanFilePath;
 use crate::reconcile::QuarantineMode;
 use crate::reconcile::ReconcileApplyRequest;
 use crate::reconcile::StateFilePath;
+use crate::reconcile::TargetPrefix;
 use arbitrary::Arbitrary;
 use facet::Facet;
 use figue as args;
@@ -40,6 +41,10 @@ pub struct ReconcileApplyArgs {
     /// Override the plan's existing-file write mode at runtime (in-place-patch or temp-rename).
     #[facet(args::named, default)]
     pub existing_write_mode: Option<ExistingFileWriteMode>,
+
+    /// Only apply entries matching these relative paths or prefixes (repeatable, like `terraform apply -target`).
+    #[facet(args::named, default)]
+    pub target: Vec<String>,
 }
 
 impl ReconcileApplyArgs {
@@ -49,6 +54,11 @@ impl ReconcileApplyArgs {
         let state_file = self
             .state_file
             .map_or_else(|| plan_file.default_state_file(), StateFilePath::new);
+        let targets = self
+            .target
+            .iter()
+            .filter_map(|raw| TargetPrefix::parse(raw))
+            .collect();
         ReconcileApplyRequest {
             plan_file,
             state_file,
@@ -57,6 +67,7 @@ impl ReconcileApplyArgs {
             quarantine_mode_override: self.quarantine_mode,
             missing_write_mode_override: self.missing_write_mode,
             existing_write_mode_override: self.existing_write_mode,
+            targets,
         }
     }
 

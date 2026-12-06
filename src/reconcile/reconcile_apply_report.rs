@@ -15,6 +15,7 @@ pub struct ReconcileApplyReport {
     pub skipped_identical: u64,
     pub skipped_excluded: u64,
     pub skipped_overwrites: u64,
+    pub skipped_untargeted: u64,
     pub quarantined_this_run: u64,
     pub bytes_written_this_run: u64,
     pub bytes_skipped_equal_in_place: u64,

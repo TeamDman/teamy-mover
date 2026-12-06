@@ -21,6 +21,7 @@ use super::reconcile_plan_v2::ReconcilePlanV2;
 use super::reconcile_progress_tracker::ReconcileProgressTracker;
 use super::relative_path::RelativePath;
 use super::state_file_path::StateFilePath;
+use super::target_prefix::TargetPrefix;
 use super::write_mode::WriteMetrics;
 use super::write_policy::WritePolicy;
 use eyre::Context;
@@ -51,6 +52,8 @@ pub struct ReconcileApplyRequest {
     pub missing_write_mode_override: Option<MissingFileWriteMode>,
     #[facet(default)]
     pub existing_write_mode_override: Option<ExistingFileWriteMode>,
+    #[facet(default)]
+    pub targets: Vec<TargetPrefix>,
 }
 
 struct ApplyContext {
@@ -69,6 +72,7 @@ struct ApplyCounters {
     skipped_identical: u64,
     skipped_excluded: u64,
     skipped_overwrites: u64,
+    skipped_untargeted: u64,
     quarantined_this_run: u64,
     bytes_written_this_run: u64,
     bytes_skipped_equal_in_place: u64,
@@ -138,10 +142,32 @@ impl ReconcileApplyRequest {
         let mut counters = ApplyCounters::default();
         let concurrency = default_apply_concurrency();
 
+        for target in &self.targets {
+            if !plan
+                .entries
+                .iter()
+                .any(|entry| target.matches(&entry.relative_path))
+            {
+                bail!(
+                    "target '{}' did not match any entry in plan '{}'",
+                    target.as_str(),
+                    self.plan_file.display()
+                );
+            }
+        }
+
         let pending_entries: Vec<ReconcileEntry> = plan
             .entries
             .into_iter()
-            .filter(|entry| !should_skip_entry(entry, self.only_missing, &completed_set, &mut counters))
+            .filter(|entry| {
+                !should_skip_entry(
+                    entry,
+                    self.only_missing,
+                    &self.targets,
+                    &completed_set,
+                    &mut counters,
+                )
+            })
             .collect();
         let pending_files = pending_entries.len() as u64;
         let pending_bytes: u64 = pending_entries.iter().map(|entry| entry.oracle_size).sum();
@@ -252,6 +278,7 @@ impl ReconcileApplyRequest {
             skipped_identical: counters.skipped_identical,
             skipped_excluded: counters.skipped_excluded,
             skipped_overwrites: counters.skipped_overwrites,
+            skipped_untargeted: counters.skipped_untargeted,
             quarantined_this_run: counters.quarantined_this_run,
             bytes_written_this_run: counters.bytes_written_this_run,
             bytes_skipped_equal_in_place: counters.bytes_skipped_equal_in_place,
@@ -357,9 +384,18 @@ fn maybe_flush_checkpoint(
 fn should_skip_entry(
     entry: &ReconcileEntry,
     only_missing: bool,
+    targets: &[TargetPrefix],
     completed_set: &HashSet<ReconcileEntryId>,
     counters: &mut ApplyCounters,
 ) -> bool {
+    if !targets.is_empty()
+        && !targets
+            .iter()
+            .any(|target| target.matches(&entry.relative_path))
+    {
+        counters.skipped_untargeted = counters.skipped_untargeted.saturating_add(1);
+        return true;
+    }
     match entry.action {
         ReconcileAction::SkipIdentical => {
             counters.skipped_identical = counters.skipped_identical.saturating_add(1);

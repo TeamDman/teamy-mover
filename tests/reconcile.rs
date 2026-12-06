@@ -20,6 +20,7 @@ use teamy_mover::reconcile::ReconcilePlanV2;
 use teamy_mover::reconcile::ReconcileUpgradeRequest;
 use teamy_mover::reconcile::ReconcileVerifyRequest;
 use teamy_mover::reconcile::StateFilePath;
+use teamy_mover::reconcile::TargetPrefix;
 use teamy_mover::reconcile::WriteMode;
 use teamy_mover::reconcile::WritePolicy;
 use tempfile::TempDir;
@@ -96,6 +97,7 @@ fn reconcile_plan_apply_quarantine_and_verify_end_to_end() {
                 quarantine_mode_override: None,
                 missing_write_mode_override: None,
                 existing_write_mode_override: None,
+                targets: Vec::new(),
             }
             .execute(&scope)?;
             assert_eq!(first_apply.applied_this_run, 1);
@@ -109,6 +111,7 @@ fn reconcile_plan_apply_quarantine_and_verify_end_to_end() {
                 quarantine_mode_override: None,
                 missing_write_mode_override: None,
                 existing_write_mode_override: None,
+                targets: Vec::new(),
             }
             .execute(&scope)?;
             assert_eq!(second_apply.resumed_already_completed, 1);
@@ -191,6 +194,7 @@ fn reconcile_in_place_patch_skips_equal_chunks() {
                 quarantine_mode_override: None,
                 missing_write_mode_override: None,
                 existing_write_mode_override: None,
+                targets: Vec::new(),
             }
             .execute(&scope)?;
 
@@ -278,6 +282,7 @@ fn reconcile_replicates_timestamps_attributes_and_alternate_data_streams() {
                 quarantine_mode_override: None,
                 missing_write_mode_override: None,
                 existing_write_mode_override: None,
+                targets: Vec::new(),
             }
             .execute(&scope)?;
             assert_eq!(apply.applied_this_run, 1);
@@ -375,6 +380,7 @@ fn reconcile_upgrade_v1_plan_to_v2_and_update_write_policy() {
                 quarantine_mode_override: None,
                 missing_write_mode_override: None,
                 existing_write_mode_override: None,
+                targets: Vec::new(),
             }
             .execute(&scope)
             .expect_err("v1 plan must fail closed during apply until upgraded");
@@ -407,6 +413,7 @@ fn reconcile_upgrade_v1_plan_to_v2_and_update_write_policy() {
                 quarantine_mode_override: None,
                 missing_write_mode_override: None,
                 existing_write_mode_override: None,
+                targets: Vec::new(),
             }
             .execute(&scope)?;
             assert_eq!(apply.applied_this_run, 2);
@@ -420,6 +427,85 @@ fn reconcile_upgrade_v1_plan_to_v2_and_update_write_policy() {
             .execute(&scope)?;
             assert!(verify.all_verified);
             assert_eq!(verify.verified_identical, 2);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn reconcile_apply_with_targets_applies_only_matching_paths() {
+    let dir = TempDir::new().unwrap();
+    let oracle = dir.path().join("oracle");
+    let dest = dir.path().join("dest");
+    let quarantine = dir.path().join("quarantine");
+    let plan_file = dir.path().join("target.plan.json");
+    let state_file = dir.path().join("target.state.json");
+
+    fs::create_dir_all(oracle.join(".codex")).unwrap();
+    fs::create_dir_all(dest.join(".codex")).unwrap();
+    fs::write(oracle.join(".codex/config.toml"), b"oracle-config").unwrap();
+    fs::write(dest.join(".codex/config.toml"), b"dest-default").unwrap();
+    fs::write(oracle.join(".codex/other.toml"), b"oracle-other").unwrap();
+    fs::write(dest.join(".codex/other.toml"), b"dest-other").unwrap();
+
+    let plan_path = PlanFilePath::from_path(&plan_file);
+    let token = CancellationToken::new();
+    token
+        .with_scope(|scope| -> eyre::Result<()> {
+            ReconcilePlanRequest {
+                oracle_root: OraclePath::from_path(&oracle),
+                destination_root: DestinationPath::from_path(&dest),
+                plan_file: plan_path.clone(),
+                quarantine: QuarantineConfig::Enabled {
+                    root: QuarantinePath::from_path(&quarantine),
+                    mode: QuarantineMode::Copy,
+                },
+                write_policy: WritePolicy::default(),
+                preservation: PreservationPolicy {
+                    timestamps: false,
+                    attributes: false,
+                    streams: false,
+                },
+                exclude_prefixes: Vec::new(),
+            }
+            .execute(&scope)?;
+
+            // Unmatched target must fail closed before touching anything.
+            let unmatched_err = ReconcileApplyRequest {
+                plan_file: plan_path.clone(),
+                state_file: StateFilePath::from_path(&state_file),
+                only_missing: false,
+                fail_fast: true,
+                quarantine_mode_override: None,
+                missing_write_mode_override: None,
+                existing_write_mode_override: None,
+                targets: vec![TargetPrefix::parse(".codex/does-not-exist.toml").unwrap()],
+            }
+            .execute(&scope)
+            .expect_err("unmatched target must fail closed");
+            assert!(format!("{unmatched_err:#}").contains("did not match any entry"));
+
+            let apply = ReconcileApplyRequest {
+                plan_file: plan_path,
+                state_file: StateFilePath::from_path(&state_file),
+                only_missing: false,
+                fail_fast: true,
+                quarantine_mode_override: None,
+                missing_write_mode_override: None,
+                existing_write_mode_override: None,
+                targets: vec![TargetPrefix::parse(".codex\\config.toml").unwrap()],
+            }
+            .execute(&scope)?;
+
+            assert_eq!(apply.applied_this_run, 1);
+            assert_eq!(apply.quarantined_this_run, 1);
+            assert_eq!(apply.skipped_untargeted, 1);
+            assert_eq!(fs::read(dest.join(".codex/config.toml"))?, b"oracle-config");
+            assert_eq!(
+                fs::read(quarantine.join(".codex/config.toml"))?,
+                b"dest-default"
+            );
+            assert_eq!(fs::read(dest.join(".codex/other.toml"))?, b"dest-other");
             Ok(())
         })
         .unwrap();
