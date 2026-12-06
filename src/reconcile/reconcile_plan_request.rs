@@ -57,13 +57,13 @@ impl ReconcilePlanRequest {
         if !self.oracle_root.is_dir() {
             bail!(
                 "oracle_root '{}' does not exist or is not a directory",
-                self.oracle_root.as_str()
+                self.oracle_root.display()
             );
         }
         if !self.destination_root.is_dir() {
             bail!(
                 "destination_root '{}' does not exist or is not a directory",
-                self.destination_root.as_str()
+                self.destination_root.display()
             );
         }
 
