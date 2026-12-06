@@ -11,6 +11,13 @@ keywords = ["cli", "filesystem", "planning"]
 categories = ["command-line-utilities"]
 documentation = "https://github.com/TeamDman/teamy-mover" # "https://docs.rs/crate/abc"
 
+[[bin]]
+name = "teamy-synthetic-driver"
+path = "src/bin/teamy-synthetic-driver.rs"
+required-features = ["synthetic-child-fixture"]
+test = false
+bench = false
+
 [dependencies]
 arbitrary = { version = "1.4.1", features = ["derive"] }
 chrono = "0.4"
@@ -53,11 +60,13 @@ windows = { version = "0.62.2", features = [
     "Win32_Globalization",
     "Win32_Security",
     "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
     "Win32_System_IO",
     "Win32_System_JobObjects",
     "Win32_System_ProcessStatus",
+    "Win32_System_RemoteDesktop",
     "Win32_System_Threading",
 ] }
 
@@ -66,6 +75,7 @@ rustix = { version = "1.1.4", features = ["fs", "param", "process"] }
 
 [features]
 default = []
+synthetic-child-fixture = []
 extended_observability = []
 tracy = ["extended_observability", "dep:tracing-tracy"]
 

@@ -194,7 +194,7 @@ pub fn process_user_sid() -> Result<Vec<u8>> {
     Ok(sid)
 }
 
-fn ensure_not_impersonating() -> Result<()> {
+pub(crate) fn ensure_not_impersonating() -> Result<()> {
     let mut raw = HANDLE::default();
     // SAFETY: GetCurrentThread returns a live pseudo-handle; raw is writable.
     let thread = unsafe { GetCurrentThread() };
@@ -959,14 +959,30 @@ pub fn create_private_file(
     expected_parent: FileIdentity,
     name: &str,
 ) -> Result<ExclusiveFile> {
+    create_private_file_checked(parent, expected_parent, name, &|| Ok(()))
+}
+
+/// As `create_private_file`, with cooperative checkpoints before file creation
+/// and while validating the created handle. The check is an operation boundary,
+/// not a mechanism for cancelling an already-dispatched kernel call.
+#[expect(clippy::too_many_lines, reason = "keep checked NT creation and handle ownership in one routine")]
+pub(crate) fn create_private_file_checked(
+    parent: &File,
+    expected_parent: FileIdentity,
+    name: &str,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<ExclusiveFile> {
+    check()?;
     ensure!(valid_component(name), "invalid private file component");
     ensure_not_impersonating()?;
+    check()?;
     let user = process_user_sid()?;
     ensure!(
         directory_identity(parent)? == expected_parent,
         "parent identity mismatch"
     );
     verify_directory_acl(parent, &user, true)?;
+    check()?;
     let security = private_directory_security()?;
     let mut wide: Vec<u16> = name.encode_utf16().collect();
     let length = u16::try_from(
@@ -989,6 +1005,7 @@ pub fn create_private_file(
     };
     let mut raw = HANDLE::default();
     let mut status_block = IO_STATUS_BLOCK::default();
+    check()?;
     // SAFETY: the retained parent, component and descriptor remain live;
     // output pointers are writable. FILE_CREATE does not open an existing
     // name, and zero sharing denies competing opens while the handle is held.
@@ -1043,6 +1060,7 @@ pub fn create_private_file(
     // SAFETY: successful NtCreateFile returned a uniquely owned file handle.
     let file = unsafe { File::from_raw_handle(raw.0) };
     let result = (|| {
+        check()?;
         let identity = regular_file_identity(&file)?;
         ensure!(
             identity.volume_serial == expected_parent.volume_serial,
@@ -1054,7 +1072,9 @@ pub fn create_private_file(
             "parent identity changed"
         );
         inspect_object_acl(&file, &user, true, false, false)?;
+        check()?;
         verify_directory_acl(parent, &user, true)?;
+        check()?;
         Ok(())
     })();
     if let Err(error) = result {

@@ -67,15 +67,27 @@ impl<W: Write> FileVerifier<W> {
     ///
     /// # Errors
     /// Returns an error for a poisoned, incomplete, corrupt or unflushable body.
-    pub fn finish(mut self) -> Result<W> {
-        ensure!(!self.failed, "file verifier has failed");
-        ensure!(self.seen == self.expected_bytes, "file body is incomplete");
-        let actual = format!("{:x}", self.hasher.finalize());
-        ensure!(
-            actual == self.expected_sha256,
-            "file digest does not match approval"
-        );
-        self.output.flush()?;
-        Ok(self.output)
+    pub fn finish(self) -> Result<W> {
+        self.finish_preserving().map_err(|(_output, error)| error)
+    }
+
+    /// Verify and flush without losing the sink on failure. The reverse
+    /// receiver uses this to quarantine the same open handle on uncertainty.
+    pub(crate) fn finish_preserving(mut self) -> std::result::Result<W, (W, eyre::Report)> {
+        let check = (|| -> Result<()> {
+            ensure!(!self.failed, "file verifier has failed");
+            ensure!(self.seen == self.expected_bytes, "file body is incomplete");
+            let actual = format!("{:x}", self.hasher.clone().finalize());
+            ensure!(
+                actual == self.expected_sha256,
+                "file digest does not match approval"
+            );
+            self.output.flush()?;
+            Ok(())
+        })();
+        match check {
+            Ok(()) => Ok(self.output),
+            Err(error) => Err((self.output, error)),
+        }
     }
 }

@@ -25,6 +25,9 @@ use vox::Parity;
 use vox::transport::tcp::StreamLink;
 
 const MAX_FRAME_BYTES: u32 = 64 * 1024;
+// Reverse traffic includes StreamLink's four-byte length prefix in its limit.
+#[cfg(windows)]
+const MAX_REVERSE_BODY_BYTES: u32 = MAX_FRAME_BYTES - 4;
 const ESTABLISH_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A connection established with Mover's configured Vox ceilings.
@@ -56,37 +59,49 @@ fn limits() -> ConnectionResourceLimits {
 // This restricts the frame passed to StreamLink's outbound queue. It runs
 // after Vox has encoded the message and after any earlier connection queues;
 // it is not a whole-process or pre-encoding allocation bound.
-struct BoundedLink<L>(L);
+struct BoundedLink<L> {
+    inner: L,
+    max_body_bytes: u32,
+}
 
-struct BoundedLinkTx<T>(T);
+struct BoundedLinkTx<T> {
+    inner: T,
+    max_body_bytes: u32,
+}
 
 impl<L: Link> Link for BoundedLink<L> {
     type Tx = BoundedLinkTx<L::Tx>;
     type Rx = L::Rx;
 
     fn split(self) -> (Self::Tx, Self::Rx) {
-        let (tx, rx) = self.0.split();
-        (BoundedLinkTx(tx), rx)
+        let (tx, rx) = self.inner.split();
+        (
+            BoundedLinkTx {
+                inner: tx,
+                max_body_bytes: self.max_body_bytes,
+            },
+            rx,
+        )
     }
 }
 
 impl<T: LinkTx> LinkTx for BoundedLinkTx<T> {
     async fn send(&self, bytes: Vec<u8>) -> std::io::Result<()> {
-        if bytes.len() > MAX_FRAME_BYTES as usize {
+        if bytes.len() > self.max_body_bytes as usize {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "outgoing Vox frame exceeds local limit",
             ));
         }
-        self.0.send(bytes).await
+        self.inner.send(bytes).await
     }
 
     async fn close(self) -> std::io::Result<()> {
-        self.0.close().await
+        self.inner.close().await
     }
 
     fn abort(&self) {
-        self.0.abort();
+        self.inner.abort();
     }
 }
 
@@ -94,12 +109,23 @@ fn link<S>(stream: S) -> BoundedLink<StreamLink<ReadHalf<S>, WriteHalf<S>>>
 where
     S: AsyncRead + AsyncWrite,
 {
+    link_with_body_limit(stream, MAX_FRAME_BYTES)
+}
+
+fn link_with_body_limit<S>(
+    stream: S,
+    max_body_bytes: u32,
+) -> BoundedLink<StreamLink<ReadHalf<S>, WriteHalf<S>>>
+where
+    S: AsyncRead + AsyncWrite,
+{
     let (reader, writer) = tokio::io::split(stream);
-    BoundedLink(
-        StreamLink::new(reader, writer)
-            .max_receive_frame_bytes(MAX_FRAME_BYTES)
+    BoundedLink {
+        inner: StreamLink::new(reader, writer)
+            .max_receive_frame_bytes(max_body_bytes)
             .receive_queue_capacity(NonZeroUsize::MIN),
-    )
+        max_body_bytes,
+    }
 }
 
 async fn initiate<S>(stream: S) -> Result<BoundedConnection>
@@ -120,6 +146,21 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let builder = vox::acceptor_on(link(stream))
+        .max_concurrent_requests(1)
+        .channel_capacity(1)
+        .resource_limits(limits())
+        .on_lane(lanes);
+    Ok(BoundedConnection(
+        tokio::time::timeout(ESTABLISH_TIMEOUT, builder.establish_connection()).await??,
+    ))
+}
+
+#[cfg(windows)]
+async fn accept_reverse<S>(stream: S, lanes: impl LaneAcceptor) -> Result<BoundedConnection>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let builder = vox::acceptor_on(link_with_body_limit(stream, MAX_REVERSE_BODY_BYTES))
         .max_concurrent_requests(1)
         .channel_capacity(1)
         .resource_limits(limits())
@@ -175,6 +216,18 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     accept(stream, lanes).await
+}
+
+/// Reverse-only framed bound includes the four-byte stream prefix.
+#[cfg(windows)]
+pub(crate) async fn establish_reverse_server<S>(
+    stream: AuthenticatedServer<S>,
+    lanes: impl LaneAcceptor,
+) -> Result<BoundedConnection>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    accept_reverse(stream, lanes).await
 }
 
 impl BoundedConnection {
@@ -397,5 +450,37 @@ mod tests {
         sent.unwrap();
         let frame = frame_result.unwrap().expect("frame must arrive");
         assert_eq!(frame.as_bytes(), expected.as_slice());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn reverse_frame_limit_counts_stream_length_prefix() {
+        let (mut peer, receiver) = tokio::io::duplex(1024);
+        let (_writer, mut reader) = link_with_body_limit(receiver, MAX_REVERSE_BODY_BYTES).split();
+        let mut prefix = b"VOXL\x01\x00".to_vec();
+        prefix.extend_from_slice(&(MAX_REVERSE_BODY_BYTES + 1).to_le_bytes());
+        peer.write_all(&prefix).await.unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(2), reader.recv())
+            .await
+            .unwrap()
+            .err()
+            .expect("oversized reverse frame must be rejected");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+
+        let (left, right) = tokio::io::duplex(2 * MAX_FRAME_BYTES as usize);
+        let (sender, _left_rx) = link_with_body_limit(left, MAX_REVERSE_BODY_BYTES).split();
+        let (_right_tx, mut receiver) = link_with_body_limit(right, MAX_REVERSE_BODY_BYTES).split();
+        assert_eq!(
+            sender
+                .send(vec![0; MAX_REVERSE_BODY_BYTES as usize + 1])
+                .await
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        let expected = vec![0x5a; MAX_REVERSE_BODY_BYTES as usize];
+        let (sent, frame) = tokio::join!(sender.send(expected.clone()), receiver.recv());
+        sent.unwrap();
+        assert_eq!(frame.unwrap().unwrap().as_bytes(), expected.as_slice());
     }
 }

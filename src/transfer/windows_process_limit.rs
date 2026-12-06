@@ -99,6 +99,38 @@ pub(crate) fn is_current_process_limited() -> bool {
     RECEIVER_JOB_VERIFIED.load(std::sync::atomic::Ordering::Acquire)
 }
 
+/// Re-query the retained job's settings, current-process membership and
+/// process commit. These observations do not prove early installation or
+/// prevent an authorized process from changing the job after this check.
+pub(crate) fn verify_current_process_limit() -> Result<()> {
+    ensure!(
+        is_current_process_limited(),
+        "process job was not verified at installation"
+    );
+    let job = RECEIVER_JOB
+        .get()
+        .ok_or_else(|| eyre::eyre!("process job unavailable"))?;
+    job.verify_limits()?;
+    let mut assigned = windows::core::BOOL(0);
+    // SAFETY: GetCurrentProcess returns the current process pseudo-handle.
+    let process = unsafe { GetCurrentProcess() };
+    // SAFETY: the job is retained for process lifetime; the pseudo-handle and
+    // writable BOOL are valid for the duration of the query.
+    unsafe {
+        IsProcessInJob(
+            process,
+            Some(HANDLE(job.handle.as_raw_handle())),
+            &raw mut assigned,
+        )?;
+    };
+    ensure!(assigned.as_bool(), "process is not in its retained job");
+    ensure!(
+        committed_bytes()? <= PROCESS_MEMORY_BYTES,
+        "process exceeds its memory limit"
+    );
+    Ok(())
+}
+
 impl UnassignedReceiverJob {
     /// Create an empty one-process job and verify the requested settings.
     /// Dropping this value closes the job handle. No child is launched.
@@ -129,12 +161,18 @@ impl UnassignedReceiverJob {
                 size,
             )
         }?;
+        result.verify_limits()?;
+        Ok(result)
+    }
+
+    fn verify_limits(&self) -> Result<()> {
+        let size = u32::try_from(std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>())?;
         let mut actual = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         // SAFETY: The output pointer refers to writable storage of the declared
         // size and information class; the job handle remains owned and live.
         unsafe {
             QueryInformationJobObject(
-                Some(HANDLE(result.handle.as_raw_handle())),
+                Some(HANDLE(self.handle.as_raw_handle())),
                 JobObjectExtendedLimitInformation,
                 (&raw mut actual).cast(),
                 size,
@@ -142,12 +180,15 @@ impl UnassignedReceiverJob {
             )
         }?;
         ensure!(
-            actual.BasicLimitInformation.LimitFlags == desired.BasicLimitInformation.LimitFlags
+            actual.BasicLimitInformation.LimitFlags
+                == (JOB_OBJECT_LIMIT_PROCESS_MEMORY
+                    | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+                    | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)
                 && actual.BasicLimitInformation.ActiveProcessLimit == 1
                 && actual.ProcessMemoryLimit == PROCESS_MEMORY_BYTES,
             "Windows job limits did not match the requested configuration"
         );
-        Ok(result)
+        Ok(())
     }
 }
 
@@ -161,12 +202,18 @@ mod tests {
     }
 
     #[test]
+    fn current_process_recheck_rejects_uninstalled_job() {
+        assert!(verify_current_process_limit().is_err());
+    }
+
+    #[test]
     fn current_process_job_child() {
         if std::env::var_os("TEAMY_TEST_RECEIVER_JOB_CHILD").is_none() {
             return;
         }
         apply_current_process_limit().unwrap();
         assert!(is_current_process_limited());
+        verify_current_process_limit().unwrap();
         assert!(committed_bytes().unwrap() <= PROCESS_MEMORY_BYTES);
     }
 

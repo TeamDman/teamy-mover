@@ -6,6 +6,9 @@ mod elapsed_duration;
 pub mod logging_init;
 pub mod planning;
 pub mod transfer;
+#[cfg(all(windows, test))]
+#[path = "transfer/windows_synthetic_diagnostics.rs"]
+mod synthetic_diagnostics;
 #[cfg(windows)]
 mod windows_startup;
 
@@ -48,6 +51,10 @@ fn version() -> String {
 /// This function will return an error if `color_eyre` installation, CLI parsing, logging initialization, command execution, or command output rendering fails.
 ///
 pub fn main() -> eyre::Result<()> {
+    #[cfg(windows)]
+    if cli::transfer::serve::try_invoke_early()? {
+        return Ok(());
+    }
     // Install color_eyre for better error reports
     color_eyre::install()?;
     #[cfg(windows)]
