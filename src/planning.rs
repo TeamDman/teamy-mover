@@ -400,7 +400,7 @@ pub fn create_plan(
     if !base.is_dir() {
         bail!("base directory must already exist");
     }
-    let timestamp = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default();
+    let timestamp = jiff::Timestamp::now().as_nanosecond();
     let plan = MovePlan {
         version: VERSION,
         plan_id: format!(

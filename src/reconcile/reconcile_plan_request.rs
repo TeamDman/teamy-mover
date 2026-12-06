@@ -10,13 +10,14 @@ use super::preservation_policy::PreservationPolicy;
 use super::quarantine_config::QuarantineConfig;
 use super::reconcile_action::ReconcileAction;
 use super::reconcile_entry::ReconcileEntry;
+use super::reconcile_entry_id::ReconcileEntryId;
 use super::reconcile_plan_report::ReconcilePlanReport;
 use super::reconcile_plan_summary::ReconcilePlanSummary;
 use super::reconcile_plan_v1::RECONCILE_PLAN_V1;
 use super::reconcile_plan_v1::ReconcilePlanV1;
+use super::reconcile_timestamp::ReconcileTimestamp;
 use super::relative_path::RelativePath;
 use super::write_mode::WriteMode;
-use chrono::Utc;
 use eyre::Context;
 use eyre::Result;
 use eyre::bail;
@@ -92,7 +93,7 @@ impl ReconcilePlanRequest {
         let mut entries = Vec::with_capacity(oracle_files.len());
         for (idx, relative_path) in oracle_files.into_iter().enumerate() {
             cancellation_scope.bail_if_cancelled()?;
-            let id = (idx as u64).saturating_add(1);
+            let id = ReconcileEntryId::new((idx as u64).saturating_add(1));
             entries.push(plan_single_entry(
                 &mut ctx,
                 id,
@@ -106,7 +107,7 @@ impl ReconcilePlanRequest {
         let metadata_only_preview = ctx.metadata_only_preview;
         let plan = ReconcilePlanV1 {
             version: RECONCILE_PLAN_V1,
-            created_at: Utc::now().to_rfc3339(),
+            created_at: ReconcileTimestamp::now(),
             oracle_root,
             destination_root,
             quarantine: self.quarantine.clone(),
@@ -186,7 +187,7 @@ fn collect_oracle_files(
 
 fn plan_single_entry(
     ctx: &mut PlanWalkContext<'_>,
-    id: u64,
+    id: ReconcileEntryId,
     relative_path: RelativePath,
     cancellation_scope: &CancellationScope,
 ) -> Result<ReconcileEntry> {
@@ -195,7 +196,7 @@ fn plan_single_entry(
         .metadata()
         .with_context(|| format!("failed to stat oracle file '{}'", oracle.as_path().display()))?
         .len();
-    let oracle_meta = FileMetadataSnapshot::capture(oracle.as_path(), ctx.preservation.streams)?;
+    let oracle_meta = FileMetadataSnapshot::capture(&oracle, ctx.preservation.streams)?;
 
     if ctx
         .exclude_prefixes
@@ -263,7 +264,7 @@ fn plan_single_entry(
         Ok(dest_meta_fs) => {
             let destination_size = dest_meta_fs.len();
             let dest_meta =
-                FileMetadataSnapshot::capture(destination.as_path(), ctx.preservation.streams)?;
+                FileMetadataSnapshot::capture(&destination, ctx.preservation.streams)?;
             let ts_diff =
                 ctx.preservation.timestamps && oracle_meta.timestamps_differ_from(&dest_meta);
             let attr_diff =

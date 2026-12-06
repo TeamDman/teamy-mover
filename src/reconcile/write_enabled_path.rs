@@ -1,6 +1,8 @@
 use super::destination_path::DestinationPath;
+use super::plan_file_path::PlanFilePath;
 use super::quarantine_path::QuarantinePath;
 use super::read_only_path::ReadOnlyPath;
+use super::state_file_path::StateFilePath;
 use facet::Facet;
 use std::ops::Deref;
 use std::ops::DerefMut;
@@ -91,6 +93,18 @@ impl From<&QuarantinePath> for WriteEnabledPath {
 
 impl From<QuarantinePath> for WriteEnabledPath {
     fn from(value: QuarantinePath) -> Self {
+        Self(value.as_path().to_path_buf())
+    }
+}
+
+impl From<&PlanFilePath> for WriteEnabledPath {
+    fn from(value: &PlanFilePath) -> Self {
+        Self(value.as_path().to_path_buf())
+    }
+}
+
+impl From<&StateFilePath> for WriteEnabledPath {
+    fn from(value: &StateFilePath) -> Self {
         Self(value.as_path().to_path_buf())
     }
 }

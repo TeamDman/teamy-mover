@@ -5,10 +5,10 @@ use super::quarantine_mode::QuarantineMode;
 use super::quarantine_path::QuarantinePath;
 use super::relative_path::RelativePath;
 use super::write_mode::copy_file_verified;
-use chrono::Utc;
 use eyre::Context;
 use eyre::Result;
 use facet::Facet;
+use jiff::Timestamp;
 use std::fs;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -138,7 +138,7 @@ fn unique_quarantine_path(
     Ok(Some(QuarantinePath::from_path(
         &base_quarantine_path.as_path().with_file_name(format!(
             "{file_name}.prev-{}-{seq}",
-            Utc::now().timestamp()
+            Timestamp::now().as_second()
         )),
     )))
 }

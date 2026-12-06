@@ -13,7 +13,7 @@ documentation = "https://github.com/TeamDman/teamy-mover" # "https://docs.rs/cra
 
 [dependencies]
 arbitrary = { version = "1.4.1", features = ["derive"] }
-chrono = "0.4"
+jiff = { version = "1.0.2", features = ["arbitrary"] }
 color-eyre = "0.6.5"
 eyre = "0.6.12"
 bytes = "1"
@@ -35,7 +35,7 @@ tracing-subscriber = { version = "0.3.19", default-features = false, features = 
 tracing-tracy = { version = "0.11", optional = true, default-features = false, features = ["enable", "system-tracing", "context-switch-tracing", "sampling", "code-transfer", "callstack-inlines", "only-localhost"] }
 tokio = { version = "1.49.0", features = ["full"] }
 teamy-cancellation = { version = "=0.8.0", features = ["figue", "arbitrary"] }
-facet = { package = "teamy-facet", version = "=0.50.0-rc.7", features = ["uuid", "compact_str", "chrono", "net"] }
+facet = { package = "teamy-facet", version = "=0.50.0-rc.7", features = ["uuid", "compact_str", "net"] }
 facet-csv = { package = "teamy-facet-csv", version = "=0.50.0-rc.9" }
 facet-json = { package = "teamy-facet-json", version = "=0.50.0-rc.9" }
 facet-pretty = { package = "teamy-facet-pretty", version = "=0.50.0-rc.7" }

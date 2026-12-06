@@ -1,8 +1,10 @@
 //! File timestamps, Windows attributes, and NTFS Alternate Data Streams (ADS)
 //! inspection, comparison, and replication attached to `FileMetadataSnapshot`.
 
-use super::destination_path::DestinationPath;
-use super::oracle_path::OraclePath;
+use super::alternate_stream_name::AlternateStreamName;
+use super::read_only_path::ReadOnlyPath;
+use super::windows_file_attributes::WindowsFileAttributes;
+use super::write_enabled_path::WriteEnabledPath;
 use eyre::Context;
 use eyre::Result;
 use facet::Facet;
@@ -13,7 +15,6 @@ use std::fs::{self};
 use std::io::Read;
 use std::io::Write;
 use std::path::Path;
-use std::path::PathBuf;
 use std::time::Duration;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
@@ -28,11 +29,6 @@ use std::os::windows::io::AsRawHandle;
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 #[cfg(windows)]
 const STREAM_INFO_BUFFER_BYTES: usize = 64 * 1024;
-/// User-meaningful NTFS attributes: ReadOnly (0x1), Hidden (0x2), System (0x4), Archive (0x20).
-#[cfg(windows)]
-const PRESERVED_WINDOWS_ATTR_MASK: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004 | 0x0000_0020;
-#[cfg(windows)]
-const FILE_ATTRIBUTE_READONLY_BIT: u32 = 0x0000_0001;
 
 #[derive(Facet, Clone, Debug, Default, PartialEq, Eq)]
 #[facet(deny_unknown_fields)]
@@ -42,18 +38,20 @@ pub struct FileMetadataSnapshot {
     #[facet(default)]
     pub modified_unix_nanos: Option<i64>,
     #[facet(default)]
-    pub windows_attributes: Option<u32>,
+    pub windows_attributes: Option<WindowsFileAttributes>,
     #[facet(default)]
-    pub named_streams: Vec<String>,
+    pub named_streams: Vec<AlternateStreamName>,
 }
 
 impl FileMetadataSnapshot {
-    /// Capture timestamps, preserved Windows attributes, and optionally named ADS for `path`.
+    /// Capture timestamps, preserved Windows attributes, and optionally named ADS for any read-only path.
     ///
     /// # Errors
     /// Returns an error if file metadata or Windows stream enumeration fails.
-    pub fn capture(path: &Path, include_streams: bool) -> Result<Self> {
-        let meta = fs::metadata(path)
+    pub fn capture(path: impl Into<ReadOnlyPath>, include_streams: bool) -> Result<Self> {
+        let path = path.into();
+        let meta = path
+            .metadata()
             .with_context(|| format!("failed to read metadata for '{}'", path.display()))?;
         let created_unix_nanos = meta.created().ok().and_then(system_time_to_unix_nanos);
         let modified_unix_nanos = meta.modified().ok().and_then(system_time_to_unix_nanos);
@@ -74,8 +72,8 @@ impl FileMetadataSnapshot {
 
     #[must_use]
     pub fn timestamps_differ_from(&self, other: &Self) -> bool {
-        let mod_differs =
-            self.modified_unix_nanos.is_some() && self.modified_unix_nanos != other.modified_unix_nanos;
+        let mod_differs = self.modified_unix_nanos.is_some()
+            && self.modified_unix_nanos != other.modified_unix_nanos;
         #[cfg(windows)]
         let created_differs = self.created_unix_nanos.is_some()
             && self.created_unix_nanos != other.created_unix_nanos;
@@ -89,16 +87,17 @@ impl FileMetadataSnapshot {
         self.windows_attributes.is_some() && self.windows_attributes != other.windows_attributes
     }
 
-    /// Apply captured timestamps (created + modified) onto `destination`.
+    /// Apply captured timestamps (created + modified) onto any write-enabled target path.
     ///
     /// # Errors
-    /// Returns an error if opening the destination handle or setting file times fails.
-    pub fn apply_timestamps_to(&self, destination: &DestinationPath) -> Result<()> {
+    /// Returns an error if opening the target handle or setting file times fails.
+    pub fn apply_timestamps_to(&self, target: impl Into<WriteEnabledPath>) -> Result<()> {
         if self.created_unix_nanos.is_none() && self.modified_unix_nanos.is_none() {
             return Ok(());
         }
-        clear_readonly_if_set(destination)?;
-        let dest_path = destination.as_path();
+        let target = target.into();
+        clear_readonly_if_set(target.clone())?;
+        let dest_path = target.as_path();
         let mut times = FileTimes::new();
         if let Some(modified) = self.modified_unix_nanos {
             times = times.set_modified(unix_nanos_to_system_time(modified));
@@ -121,20 +120,21 @@ impl FileMetadataSnapshot {
         Ok(())
     }
 
-    /// Apply preserved Windows file attributes onto `destination`.
+    /// Apply preserved Windows file attributes onto any write-enabled target path.
     ///
     /// # Errors
     /// Returns an error if updating attributes fails.
     #[cfg(windows)]
-    pub fn apply_attributes_to(&self, destination: &DestinationPath) -> Result<()> {
+    pub fn apply_attributes_to(&self, target: impl Into<WriteEnabledPath>) -> Result<()> {
         let Some(target_masked) = self.windows_attributes else {
             return Ok(());
         };
-        let dest_path = destination.as_path();
+        let target = target.into();
+        let dest_path = target.as_path();
         let current = fs::metadata(dest_path)
             .with_context(|| format!("failed to read attributes on '{}'", dest_path.display()))?
             .file_attributes();
-        let updated = (current & !PRESERVED_WINDOWS_ATTR_MASK) | target_masked;
+        let updated = target_masked.merge_into_raw(current);
         if updated != current {
             set_windows_attributes_raw(dest_path, updated)?;
         }
@@ -146,7 +146,7 @@ impl FileMetadataSnapshot {
     /// # Errors
     /// Never returns an error on non-Windows platforms.
     #[cfg(not(windows))]
-    pub fn apply_attributes_to(&self, _destination: &DestinationPath) -> Result<()> {
+    pub fn apply_attributes_to(&self, _target: impl Into<WriteEnabledPath>) -> Result<()> {
         Ok(())
     }
 }
@@ -169,28 +169,31 @@ fn unix_nanos_to_system_time(nanos: i64) -> SystemTime {
 }
 
 #[cfg(windows)]
-fn read_windows_attributes(meta: &fs::Metadata) -> Option<u32> {
-    Some(meta.file_attributes() & PRESERVED_WINDOWS_ATTR_MASK)
+fn read_windows_attributes(meta: &fs::Metadata) -> Option<WindowsFileAttributes> {
+    Some(WindowsFileAttributes::from_raw_masked(
+        meta.file_attributes(),
+    ))
 }
 
 #[cfg(not(windows))]
-fn read_windows_attributes(_meta: &fs::Metadata) -> Option<u32> {
+fn read_windows_attributes(_meta: &fs::Metadata) -> Option<WindowsFileAttributes> {
     None
 }
 
-/// Clear the Windows `FILE_ATTRIBUTE_READONLY` bit if set so a destination file can be updated.
+/// Clear the Windows `FILE_ATTRIBUTE_READONLY` bit if set so a write-enabled target can be updated.
 ///
 /// # Errors
 /// Returns an error if reading or clearing attributes fails.
 #[cfg(windows)]
-pub fn clear_readonly_if_set(destination: &DestinationPath) -> Result<()> {
-    let path = destination.as_path();
+pub fn clear_readonly_if_set(target: impl Into<WriteEnabledPath>) -> Result<()> {
+    let target = target.into();
+    let path = target.as_path();
     let Ok(meta) = fs::metadata(path) else {
         return Ok(());
     };
     let attrs = meta.file_attributes();
-    if (attrs & FILE_ATTRIBUTE_READONLY_BIT) != 0 {
-        set_windows_attributes_raw(path, attrs & !FILE_ATTRIBUTE_READONLY_BIT)?;
+    if WindowsFileAttributes::is_readonly_raw(attrs) {
+        set_windows_attributes_raw(path, WindowsFileAttributes::clear_readonly_raw(attrs))?;
     }
     Ok(())
 }
@@ -200,7 +203,7 @@ pub fn clear_readonly_if_set(destination: &DestinationPath) -> Result<()> {
 /// # Errors
 /// Never returns an error on non-Windows platforms.
 #[cfg(not(windows))]
-pub fn clear_readonly_if_set(_destination: &DestinationPath) -> Result<()> {
+pub fn clear_readonly_if_set(_target: impl Into<WriteEnabledPath>) -> Result<()> {
     Ok(())
 }
 
@@ -228,7 +231,7 @@ fn set_windows_attributes_raw(path: &Path, attrs: u32) -> Result<()> {
 }
 
 #[cfg(windows)]
-pub fn list_named_streams(path: &Path) -> Result<Vec<String>> {
+pub fn list_named_streams(path: impl Into<ReadOnlyPath>) -> Result<Vec<AlternateStreamName>> {
     use windows::Win32::Foundation::ERROR_HANDLE_EOF;
     use windows::Win32::Foundation::ERROR_SUCCESS;
     use windows::Win32::Foundation::GetLastError;
@@ -237,7 +240,9 @@ pub fn list_named_streams(path: &Path) -> Result<Vec<String>> {
     use windows::Win32::Storage::FileSystem::FileStreamInfo;
     use windows::Win32::Storage::FileSystem::GetFileInformationByHandleEx;
 
-    let file = File::open(path)
+    let path = path.into();
+    let file = path
+        .open_read()
         .with_context(|| format!("failed to open '{}' to list streams", path.display()))?;
     let mut buffer = vec![0_u64; STREAM_INFO_BUFFER_BYTES / std::mem::size_of::<u64>()];
     // SAFETY: SetLastError writes thread-local error state synchronously.
@@ -278,7 +283,7 @@ pub fn list_named_streams(path: &Path) -> Result<Vec<String>> {
 }
 
 #[cfg(windows)]
-fn parse_named_stream_records(bytes: &[u8]) -> Result<Vec<String>> {
+fn parse_named_stream_records(bytes: &[u8]) -> Result<Vec<AlternateStreamName>> {
     use windows::Win32::Storage::FileSystem::FILE_STREAM_INFO;
 
     let name_offset = std::mem::offset_of!(FILE_STREAM_INFO, StreamName);
@@ -302,13 +307,8 @@ fn parse_named_stream_records(bytes: &[u8]) -> Result<Vec<String>> {
                 .map(|pair| u16::from_le_bytes(*pair))
                 .collect();
             let full_name = String::from_utf16_lossy(&utf16);
-            if full_name != "::$DATA"
-                && let Some(stripped) = full_name
-                    .strip_prefix(':')
-                    .and_then(|rest| rest.strip_suffix(":$DATA"))
-                && !stripped.is_empty()
-            {
-                streams.push(stripped.to_string());
+            if let Some(parsed) = AlternateStreamName::from_ntfs_record(&full_name) {
+                streams.push(parsed);
             }
         }
         if next == 0 {
@@ -322,22 +322,15 @@ fn parse_named_stream_records(bytes: &[u8]) -> Result<Vec<String>> {
 }
 
 #[cfg(not(windows))]
-pub fn list_named_streams(_path: &Path) -> Result<Vec<String>> {
+pub fn list_named_streams(_path: impl Into<ReadOnlyPath>) -> Result<Vec<AlternateStreamName>> {
     Ok(Vec::new())
 }
 
-fn ads_path(base_path: &Path, stream_name: &str) -> PathBuf {
-    let mut os = base_path.as_os_str().to_os_string();
-    os.push(":");
-    os.push(stream_name);
-    PathBuf::from(os)
-}
-
-fn streams_bytes_equal(oracle_stream: &Path, dest_stream: &Path) -> Result<bool> {
-    let mut f1 = File::open(oracle_stream)
-        .with_context(|| format!("failed to open stream '{}'", oracle_stream.display()))?;
-    let mut f2 = File::open(dest_stream)
-        .with_context(|| format!("failed to open stream '{}'", dest_stream.display()))?;
+fn streams_bytes_equal(left_stream: &Path, right_stream: &Path) -> Result<bool> {
+    let mut f1 = File::open(left_stream)
+        .with_context(|| format!("failed to open stream '{}'", left_stream.display()))?;
+    let mut f2 = File::open(right_stream)
+        .with_context(|| format!("failed to open stream '{}'", right_stream.display()))?;
     let mut b1 = vec![0_u8; STREAM_CHUNK_BYTES];
     let mut b2 = vec![0_u8; STREAM_CHUNK_BYTES];
     loop {
@@ -352,52 +345,57 @@ fn streams_bytes_equal(oracle_stream: &Path, dest_stream: &Path) -> Result<bool>
     }
 }
 
-/// Compare all named Alternate Data Streams between oracle and destination byte-for-byte.
+/// Compare all named Alternate Data Streams between two read-only paths byte-for-byte.
 ///
 /// # Errors
 /// Returns an error if stream reading fails.
 pub fn named_streams_differ(
-    oracle: &OraclePath,
-    destination: &DestinationPath,
-    oracle_streams: &[String],
-    dest_streams: &[String],
+    left: impl Into<ReadOnlyPath>,
+    right: impl Into<ReadOnlyPath>,
+    left_streams: &[AlternateStreamName],
+    right_streams: &[AlternateStreamName],
 ) -> Result<bool> {
-    if oracle_streams != dest_streams {
+    if left_streams != right_streams {
         return Ok(true);
     }
-    for stream in oracle_streams {
-        let o_ads = ads_path(oracle.as_path(), stream);
-        let d_ads = ads_path(destination.as_path(), stream);
-        if !streams_bytes_equal(&o_ads, &d_ads)? {
+    let left = left.into();
+    let right = right.into();
+    for stream in left_streams {
+        let left_ads = stream.attach_to(left.as_path());
+        let right_ads = stream.attach_to(right.as_path());
+        if !streams_bytes_equal(&left_ads, &right_ads)? {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
-/// Replicate oracle's named Alternate Data Streams onto destination and remove stale destination streams.
+/// Replicate named Alternate Data Streams from a read-only source onto a write-enabled target.
 ///
 /// # Errors
 /// Returns an error if copying, verifying, or removing a named stream fails.
-pub fn sync_named_streams(oracle: &OraclePath, destination: &DestinationPath) -> Result<()> {
-    clear_readonly_if_set(destination)?;
-    let oracle_path = oracle.as_path();
-    let dest_path = destination.as_path();
-    let oracle_streams = list_named_streams(oracle_path)?;
-    let dest_streams = list_named_streams(dest_path)?;
+pub fn sync_named_streams(
+    source: impl Into<ReadOnlyPath>,
+    target: impl Into<WriteEnabledPath>,
+) -> Result<()> {
+    let source = source.into();
+    let target = target.into();
+    clear_readonly_if_set(target.clone())?;
+    let source_streams = list_named_streams(source.clone())?;
+    let target_streams = list_named_streams(target.as_read_only())?;
 
-    for stale in dest_streams
+    for stale in target_streams
         .iter()
-        .filter(|stream| !oracle_streams.contains(stream))
+        .filter(|stream| !source_streams.contains(stream))
     {
-        let stale_path = ads_path(dest_path, stale);
+        let stale_path = stale.attach_to(target.as_path());
         fs::remove_file(&stale_path)
             .with_context(|| format!("failed to remove stale stream '{}'", stale_path.display()))?;
     }
 
-    for stream in &oracle_streams {
-        let src = ads_path(oracle_path, stream);
-        let dst = ads_path(dest_path, stream);
+    for stream in &source_streams {
+        let src = stream.attach_to(source.as_path());
+        let dst = stream.attach_to(target.as_path());
         let mut reader =
             File::open(&src).with_context(|| format!("failed to open '{}'", src.display()))?;
         let mut writer =

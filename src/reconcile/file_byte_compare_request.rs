@@ -4,11 +4,17 @@ use eyre::Result;
 use facet::Facet;
 use std::fs::File;
 use std::io::Read;
+use std::pin::Pin;
 use teamy_cancellation::CancellationScope;
+use tokio::fs::File as AsyncFile;
+use tokio::io::AsyncReadExt;
 
 const COMPARE_CHUNK_BYTES: usize = 256 * 1024;
 
 /// Serializable strictly read-only request to compare two files byte-for-byte without hashing shortcuts.
+///
+/// Implements `IntoFuture` so callers can `.await` directly with parallel chunk reads across drives.
+#[must_use = "FileByteCompareRequest does nothing unless executed or awaited"]
 #[derive(Facet, Clone, Debug, PartialEq, Eq)]
 #[facet(deny_unknown_fields)]
 pub struct FileByteCompareRequest {
@@ -29,7 +35,6 @@ pub enum FileByteCompareResult {
 }
 
 impl FileByteCompareRequest {
-    #[must_use]
     pub fn new(left: impl Into<ReadOnlyPath>, right: impl Into<ReadOnlyPath>) -> Self {
         Self {
             left: left.into(),
@@ -37,19 +42,26 @@ impl FileByteCompareRequest {
         }
     }
 
-    /// Execute the byte-for-byte comparison cooperatively respecting cancellation.
+    /// Execute the byte-for-byte comparison asynchronously, reading both files in parallel.
     ///
     /// # Errors
     /// Returns an error if either file cannot be opened/read or cancellation is requested.
-    pub fn execute(&self, cancellation_scope: &CancellationScope) -> Result<FileByteCompareResult> {
-        let mut left_file = self
-            .left
-            .open_read()
-            .with_context(|| format!("failed to open file '{}'", self.left.display()))?;
-        let mut right_file = self
-            .right
-            .open_read()
-            .with_context(|| format!("failed to open file '{}'", self.right.display()))?;
+    pub async fn execute_async(
+        &self,
+        cancellation_scope: Option<&CancellationScope>,
+    ) -> Result<FileByteCompareResult> {
+        let (mut left_file, mut right_file) = tokio::try_join!(
+            async {
+                AsyncFile::open(self.left.as_path())
+                    .await
+                    .with_context(|| format!("failed to open file '{}'", self.left.display()))
+            },
+            async {
+                AsyncFile::open(self.right.as_path())
+                    .await
+                    .with_context(|| format!("failed to open file '{}'", self.right.display()))
+            }
+        )?;
 
         let mut left_buf = vec![0_u8; COMPARE_CHUNK_BYTES];
         let mut right_buf = vec![0_u8; COMPARE_CHUNK_BYTES];
@@ -58,11 +70,21 @@ impl FileByteCompareRequest {
         let mut equal_bytes: u64 = 0;
 
         loop {
-            cancellation_scope.bail_if_cancelled()?;
-            let n_left = read_chunk(&mut left_file, &mut left_buf)
-                .with_context(|| format!("failed reading file '{}'", self.left.display()))?;
-            let n_right = read_chunk(&mut right_file, &mut right_buf)
-                .with_context(|| format!("failed reading file '{}'", self.right.display()))?;
+            if let Some(scope) = cancellation_scope {
+                scope.bail_if_cancelled()?;
+            }
+            let (n_left, n_right) = tokio::try_join!(
+                async {
+                    read_chunk_async(&mut left_file, &mut left_buf)
+                        .await
+                        .with_context(|| format!("failed reading file '{}'", self.left.display()))
+                },
+                async {
+                    read_chunk_async(&mut right_file, &mut right_buf)
+                        .await
+                        .with_context(|| format!("failed reading file '{}'", self.right.display()))
+                }
+            )?;
 
             if n_left == 0 && n_right == 0 {
                 break;
@@ -96,6 +118,45 @@ impl FileByteCompareRequest {
             }),
         }
     }
+
+    /// Execute the byte-for-byte comparison from synchronous callers, running parallel reads
+    /// on the active Tokio runtime when available.
+    ///
+    /// # Errors
+    /// Returns an error if either file cannot be opened/read or cancellation is requested.
+    pub fn execute(&self, cancellation_scope: &CancellationScope) -> Result<FileByteCompareResult> {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            return tokio::task::block_in_place(|| {
+                handle.block_on(self.execute_async(Some(cancellation_scope)))
+            });
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .wrap_err("failed to build temporary tokio runtime for parallel byte compare")?;
+        runtime.block_on(self.execute_async(Some(cancellation_scope)))
+    }
+}
+
+impl IntoFuture for FileByteCompareRequest {
+    type Output = Result<FileByteCompareResult>;
+    type IntoFuture = Pin<Box<dyn Future<Output = Self::Output> + Send + 'static>>;
+
+    fn into_future(self) -> Self::IntoFuture {
+        Box::pin(async move { self.execute_async(None).await })
+    }
+}
+
+async fn read_chunk_async(file: &mut AsyncFile, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut total = 0;
+    while total < buf.len() {
+        let n = file.read(&mut buf[total..]).await?;
+        if n == 0 {
+            break;
+        }
+        total += n;
+    }
+    Ok(total)
 }
 
 pub(crate) fn read_chunk(file: &mut File, buf: &mut [u8]) -> std::io::Result<usize> {

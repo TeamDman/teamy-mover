@@ -1,8 +1,9 @@
 use super::plan_file_path::PlanFilePath;
+use super::reconcile_entry_id::ReconcileEntryId;
 use super::reconcile_failure::ReconcileFailure;
 use super::reconcile_plan_v1::write_json_atomic;
+use super::reconcile_timestamp::ReconcileTimestamp;
 use super::state_file_path::StateFilePath;
-use chrono::Utc;
 use eyre::Context;
 use eyre::Result;
 use eyre::bail;
@@ -17,8 +18,8 @@ pub const RECONCILE_APPLY_STATE_V1: u32 = 1;
 pub struct ReconcileApplyStateV1 {
     pub version: u32,
     pub plan_file: PlanFilePath,
-    pub updated_at: String,
-    pub completed_ids: Vec<u64>,
+    pub updated_at: ReconcileTimestamp,
+    pub completed_ids: Vec<ReconcileEntryId>,
     pub failed: Vec<ReconcileFailure>,
 }
 
@@ -33,7 +34,7 @@ impl ReconcileApplyStateV1 {
             return Ok(Self {
                 version: RECONCILE_APPLY_STATE_V1,
                 plan_file: plan_file.clone(),
-                updated_at: Utc::now().to_rfc3339(),
+                updated_at: ReconcileTimestamp::now(),
                 completed_ids: Vec::new(),
                 failed: Vec::new(),
             });
@@ -59,7 +60,7 @@ impl ReconcileApplyStateV1 {
     /// # Errors
     /// Returns an error if serialization or atomic file replacement fails.
     pub fn save_atomic(&mut self, state_file: &StateFilePath) -> Result<()> {
-        self.updated_at = Utc::now().to_rfc3339();
-        write_json_atomic(state_file.as_path(), self)
+        self.updated_at = ReconcileTimestamp::now();
+        write_json_atomic(state_file, self)
     }
 }

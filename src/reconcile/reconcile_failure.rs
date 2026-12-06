@@ -1,3 +1,4 @@
+use super::reconcile_entry_id::ReconcileEntryId;
 use super::relative_path::RelativePath;
 use facet::Facet;
 
@@ -5,7 +6,7 @@ use facet::Facet;
 #[derive(Facet, Clone, Debug, PartialEq, Eq)]
 #[facet(deny_unknown_fields)]
 pub struct ReconcileFailure {
-    pub entry_id: u64,
+    pub entry_id: ReconcileEntryId,
     pub relative_path: RelativePath,
     pub error: String,
 }

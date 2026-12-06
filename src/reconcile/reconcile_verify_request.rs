@@ -73,8 +73,8 @@ impl ReconcileVerifyRequest {
             }
 
             match (
-                FileMetadataSnapshot::capture(oracle.as_path(), preservation.streams),
-                FileMetadataSnapshot::capture(destination.as_path(), preservation.streams),
+                FileMetadataSnapshot::capture(&oracle, preservation.streams),
+                FileMetadataSnapshot::capture(&destination, preservation.streams),
             ) {
                 (Ok(oracle_meta), Ok(dest_meta)) => {
                     if preservation.timestamps && oracle_meta.timestamps_differ_from(&dest_meta) {

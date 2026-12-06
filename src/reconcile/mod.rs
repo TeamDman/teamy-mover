@@ -3,6 +3,7 @@
 //! The oracle tree is strictly read-only: `OraclePath` exposes no mutating operations,
 //! preventing accidental modification or quarantine of oracle files at compile time.
 
+mod alternate_stream_name;
 mod destination_path;
 mod exclude_prefix;
 mod file_byte_compare_request;
@@ -19,19 +20,23 @@ mod reconcile_apply_report;
 mod reconcile_apply_request;
 mod reconcile_apply_state_v1;
 mod reconcile_entry;
+mod reconcile_entry_id;
 mod reconcile_failure;
 mod reconcile_plan_report;
 mod reconcile_plan_request;
 mod reconcile_plan_summary;
 mod reconcile_plan_v1;
+mod reconcile_timestamp;
 mod reconcile_verify_report;
 mod reconcile_verify_request;
 mod relative_path;
 mod state_file_path;
 mod verify_mismatch;
+mod windows_file_attributes;
 mod write_enabled_path;
 mod write_mode;
 
+pub use alternate_stream_name::AlternateStreamName;
 pub use destination_path::DestinationPath;
 pub use exclude_prefix::ExcludePrefix;
 pub use file_byte_compare_request::FileByteCompareRequest;
@@ -50,17 +55,20 @@ pub use reconcile_apply_request::ReconcileApplyRequest;
 pub use reconcile_apply_state_v1::RECONCILE_APPLY_STATE_V1;
 pub use reconcile_apply_state_v1::ReconcileApplyStateV1;
 pub use reconcile_entry::ReconcileEntry;
+pub use reconcile_entry_id::ReconcileEntryId;
 pub use reconcile_failure::ReconcileFailure;
 pub use reconcile_plan_report::ReconcilePlanReport;
 pub use reconcile_plan_request::ReconcilePlanRequest;
 pub use reconcile_plan_summary::ReconcilePlanSummary;
 pub use reconcile_plan_v1::RECONCILE_PLAN_V1;
 pub use reconcile_plan_v1::ReconcilePlanV1;
+pub use reconcile_timestamp::ReconcileTimestamp;
 pub use reconcile_verify_report::ReconcileVerifyReport;
 pub use reconcile_verify_request::ReconcileVerifyRequest;
 pub use relative_path::RelativePath;
 pub use state_file_path::StateFilePath;
 pub use verify_mismatch::VerifyMismatch;
+pub use windows_file_attributes::WindowsFileAttributes;
 pub use write_enabled_path::WriteEnabledPath;
 pub use write_mode::WriteMetrics;
 pub use write_mode::WriteMode;

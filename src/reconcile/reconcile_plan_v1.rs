@@ -6,7 +6,9 @@ use super::preservation_policy::PreservationPolicy;
 use super::quarantine_config::QuarantineConfig;
 use super::reconcile_entry::ReconcileEntry;
 use super::reconcile_plan_summary::ReconcilePlanSummary;
+use super::reconcile_timestamp::ReconcileTimestamp;
 use super::relative_path::RelativePath;
+use super::write_enabled_path::WriteEnabledPath;
 use super::write_mode::WriteMode;
 use eyre::Context;
 use eyre::Result;
@@ -15,7 +17,6 @@ use facet::Facet;
 use std::fs::File;
 use std::fs::{self};
 use std::io::Write;
-use std::path::Path;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
@@ -27,7 +28,7 @@ static ATOMIC_WRITE_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 #[facet(deny_unknown_fields)]
 pub struct ReconcilePlanV1 {
     pub version: u32,
-    pub created_at: String,
+    pub created_at: ReconcileTimestamp,
     pub oracle_root: OraclePath,
     pub destination_root: DestinationPath,
     pub quarantine: QuarantineConfig,
@@ -65,14 +66,16 @@ impl ReconcilePlanV1 {
     /// # Errors
     /// Returns an error if serialization or atomic file replacement fails.
     pub fn save_atomic(&self, plan_file: &PlanFilePath) -> Result<()> {
-        write_json_atomic(plan_file.as_path(), self)
+        write_json_atomic(plan_file, self)
     }
 }
 
-pub(crate) fn write_json_atomic<T>(path: &Path, value: &T) -> Result<()>
+pub(crate) fn write_json_atomic<T>(target: impl Into<WriteEnabledPath>, value: &T) -> Result<()>
 where
     T: Facet<'static>,
 {
+    let target = target.into();
+    let path = target.as_path();
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {

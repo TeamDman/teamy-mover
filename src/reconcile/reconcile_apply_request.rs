@@ -13,6 +13,7 @@ use super::reconcile_action::ReconcileAction;
 use super::reconcile_apply_report::ReconcileApplyReport;
 use super::reconcile_apply_state_v1::ReconcileApplyStateV1;
 use super::reconcile_entry::ReconcileEntry;
+use super::reconcile_entry_id::ReconcileEntryId;
 use super::reconcile_failure::ReconcileFailure;
 use super::reconcile_plan_v1::ReconcilePlanV1;
 use super::relative_path::RelativePath;
@@ -69,7 +70,8 @@ impl ReconcileApplyRequest {
     pub fn execute(&self, cancellation_scope: &CancellationScope) -> Result<ReconcileApplyReport> {
         let plan = ReconcilePlanV1::load(&self.plan_file)?;
         let mut state = ReconcileApplyStateV1::load_or_init(&self.state_file, &self.plan_file)?;
-        let mut completed_set: HashSet<u64> = state.completed_ids.iter().copied().collect();
+        let mut completed_set: HashSet<ReconcileEntryId> =
+            state.completed_ids.iter().copied().collect();
         state.failed.clear();
 
         let quarantine = plan
@@ -156,7 +158,7 @@ impl ReconcileApplyRequest {
 fn should_skip_entry(
     entry: &ReconcileEntry,
     only_missing: bool,
-    completed_set: &HashSet<u64>,
+    completed_set: &HashSet<ReconcileEntryId>,
     counters: &mut ApplyCounters,
 ) -> bool {
     match entry.action {
@@ -192,7 +194,7 @@ fn apply_single_entry(
 ) -> Result<(bool, WriteMetrics)> {
     let oracle = ctx.oracle_root.join_relative(&entry.relative_path);
     let destination = ctx.destination_root.join_relative(&entry.relative_path);
-    let oracle_meta = FileMetadataSnapshot::capture(oracle.as_path(), ctx.preservation.streams)?;
+    let oracle_meta = FileMetadataSnapshot::capture(&oracle, ctx.preservation.streams)?;
 
     let mut did_quarantine = false;
     let write_metrics = if entry.action == ReconcileAction::UpdateMetadataOnly {
@@ -243,8 +245,8 @@ fn verify_entry_post_apply(
     {
         bail!("post-apply byte mismatch for '{rel}' at offset {first_diff_offset}");
     }
-    let oracle_meta = FileMetadataSnapshot::capture(oracle.as_path(), preservation.streams)?;
-    let dest_meta = FileMetadataSnapshot::capture(destination.as_path(), preservation.streams)?;
+    let oracle_meta = FileMetadataSnapshot::capture(oracle, preservation.streams)?;
+    let dest_meta = FileMetadataSnapshot::capture(destination, preservation.streams)?;
     if preservation.timestamps && oracle_meta.timestamps_differ_from(&dest_meta) {
         bail!("post-apply timestamp mismatch for '{rel}'");
     }
