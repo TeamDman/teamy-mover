@@ -5,6 +5,7 @@ use super::plan_file_path::PlanFilePath;
 use super::preservation_policy::PreservationPolicy;
 use super::quarantine_config::QuarantineConfig;
 use super::reconcile_entry::ReconcileEntry;
+use super::reconcile_failure::ReconcileFailure;
 use super::reconcile_plan_summary::ReconcilePlanSummary;
 use super::reconcile_plan_v1::RECONCILE_PLAN_V1;
 use super::reconcile_plan_v1::ReconcilePlanV1;
@@ -34,6 +35,8 @@ pub struct ReconcilePlanV2 {
     pub preservation: PreservationPolicy,
     pub exclude_prefixes: Vec<ExcludePrefix>,
     pub skipped_symlinks: Vec<RelativePath>,
+    #[facet(default)]
+    pub plan_errors: Vec<ReconcileFailure>,
     pub summary: ReconcilePlanSummary,
     pub entries: Vec<ReconcileEntry>,
 }
@@ -52,6 +55,7 @@ impl ReconcilePlanV2 {
             preservation: v1.preservation,
             exclude_prefixes: v1.exclude_prefixes,
             skipped_symlinks: v1.skipped_symlinks,
+            plan_errors: Vec::new(),
             summary: v1.summary,
             entries: v1.entries,
         }

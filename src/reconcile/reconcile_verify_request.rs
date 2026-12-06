@@ -66,6 +66,7 @@ impl ReconcileVerifyRequest {
 
         let mut verified_identical: u64 = 0;
         let mut skipped_excluded: u64 = 0;
+        let mut skipped_plan_errors: u64 = 0;
         let mut mismatches = Vec::new();
         let mut io_errors = Vec::new();
         let mut join_set: JoinSet<Result<VerifyEntryOutcome>> = JoinSet::new();
@@ -73,13 +74,19 @@ impl ReconcileVerifyRequest {
         let pending_entries: Vec<ReconcileEntry> = plan
             .entries
             .into_iter()
-            .filter(|entry| {
-                if entry.action == ReconcileAction::SkipExcluded {
+            .filter(|entry| match entry.action {
+                ReconcileAction::SkipExcluded => {
                     skipped_excluded = skipped_excluded.saturating_add(1);
                     false
-                } else {
-                    true
                 }
+                ReconcileAction::SkipPlanError => {
+                    skipped_plan_errors = skipped_plan_errors.saturating_add(1);
+                    false
+                }
+                ReconcileAction::CreateMissing
+                | ReconcileAction::OverwriteDiffering
+                | ReconcileAction::UpdateMetadataOnly
+                | ReconcileAction::SkipIdentical => true,
             })
             .collect();
         let total_files = pending_entries.len() as u64;
@@ -125,13 +132,15 @@ impl ReconcileVerifyRequest {
         cancellation_scope.bail_if_cancelled()?;
 
         io_errors.sort_by_key(|failure| failure.entry_id);
-        let all_verified = mismatches.is_empty() && io_errors.is_empty();
+        let all_verified =
+            mismatches.is_empty() && io_errors.is_empty() && skipped_plan_errors == 0;
 
         Ok(ReconcileVerifyReport {
             plan_file: self.plan_file.clone(),
             all_verified,
             verified_identical,
             skipped_excluded,
+            skipped_plan_errors,
             mismatches,
             io_errors,
         })

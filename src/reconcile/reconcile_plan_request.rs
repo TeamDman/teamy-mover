@@ -11,6 +11,7 @@ use super::quarantine_config::QuarantineConfig;
 use super::reconcile_action::ReconcileAction;
 use super::reconcile_entry::ReconcileEntry;
 use super::reconcile_entry_id::ReconcileEntryId;
+use super::reconcile_failure::ReconcileFailure;
 use super::reconcile_plan_report::ReconcilePlanReport;
 use super::reconcile_plan_summary::ReconcilePlanSummary;
 use super::reconcile_plan_v2::RECONCILE_PLAN_V2;
@@ -40,6 +41,24 @@ pub struct ReconcilePlanRequest {
     pub write_policy: WritePolicy,
     pub preservation: PreservationPolicy,
     pub exclude_prefixes: Vec<ExcludePrefix>,
+    #[facet(default)]
+    pub fail_fast: bool,
+}
+
+struct PlanEntryTaskOutcome {
+    entry_id: ReconcileEntryId,
+    relative_path: RelativePath,
+    oracle_size_hint: u64,
+    result: Result<ReconcileEntry>,
+}
+
+struct PlanOutcomeCollector<'a> {
+    entries: &'a mut Vec<ReconcileEntry>,
+    plan_errors: &'a mut Vec<ReconcileFailure>,
+    progress: &'a mut ReconcileProgressTracker,
+    fail_fast: bool,
+    cancellation_scope: &'a CancellationScope,
+    first_error: &'a mut Option<eyre::Report>,
 }
 
 struct SharedPlanConfig {
@@ -108,8 +127,9 @@ impl ReconcilePlanRequest {
             preservation: self.preservation,
         });
 
-        let mut join_set: JoinSet<Result<ReconcileEntry>> = JoinSet::new();
+        let mut join_set: JoinSet<PlanEntryTaskOutcome> = JoinSet::new();
         let mut entries = Vec::with_capacity(oracle_files.len());
+        let mut plan_errors: Vec<ReconcileFailure> = Vec::new();
         let mut progress = ReconcileProgressTracker::new("plan", total_files, total_bytes);
         let mut first_error: Option<eyre::Report> = None;
 
@@ -119,7 +139,15 @@ impl ReconcilePlanRequest {
             }
             while join_set.len() >= concurrency {
                 if let Some(joined) = join_set.join_next().await {
-                    collect_plan_join_result(joined, &mut entries, &mut progress, &mut first_error);
+                    let mut collector = PlanOutcomeCollector {
+                        entries: &mut entries,
+                        plan_errors: &mut plan_errors,
+                        progress: &mut progress,
+                        fail_fast: self.fail_fast,
+                        cancellation_scope,
+                        first_error: &mut first_error,
+                    };
+                    collect_plan_join_result(joined, &mut collector);
                     if first_error.is_some() {
                         break;
                     }
@@ -132,13 +160,35 @@ impl ReconcilePlanRequest {
             let id = ReconcileEntryId::new((idx as u64).saturating_add(1));
             let cfg = Arc::clone(&shared);
             let scope = cancellation_scope.clone();
-            join_set
-                .spawn(async move { plan_single_entry_async(cfg, id, relative_path, scope).await });
+            join_set.spawn(async move {
+                let oracle_size_hint = cfg
+                    .oracle_root
+                    .join_relative(&relative_path)
+                    .metadata()
+                    .map(|meta| meta.len())
+                    .unwrap_or(0);
+                let result =
+                    plan_single_entry_async(cfg, id, relative_path.clone(), scope).await;
+                PlanEntryTaskOutcome {
+                    entry_id: id,
+                    relative_path,
+                    oracle_size_hint,
+                    result,
+                }
+            });
         }
 
         // Always drain all in-flight tasks cleanly before exiting or returning an error.
         while let Some(joined) = join_set.join_next().await {
-            collect_plan_join_result(joined, &mut entries, &mut progress, &mut first_error);
+            let mut collector = PlanOutcomeCollector {
+                entries: &mut entries,
+                plan_errors: &mut plan_errors,
+                progress: &mut progress,
+                fail_fast: self.fail_fast,
+                cancellation_scope,
+                first_error: &mut first_error,
+            };
+            collect_plan_join_result(joined, &mut collector);
         }
         progress.emit();
 
@@ -148,6 +198,7 @@ impl ReconcilePlanRequest {
         cancellation_scope.bail_if_cancelled()?;
 
         entries.sort_by_key(|entry| entry.id);
+        plan_errors.sort_by_key(|failure| failure.entry_id);
 
         let mut summary = ReconcilePlanSummary {
             total_oracle_files: total_files,
@@ -164,6 +215,7 @@ impl ReconcilePlanRequest {
                 &mut metadata_only_preview,
             );
         }
+        let plan_errors_preview = plan_errors.iter().take(50).cloned().collect();
 
         let plan = ReconcilePlanV2 {
             version: RECONCILE_PLAN_V2,
@@ -175,6 +227,7 @@ impl ReconcilePlanRequest {
             preservation: self.preservation,
             exclude_prefixes: self.exclude_prefixes.clone(),
             skipped_symlinks: skipped_symlinks.clone(),
+            plan_errors,
             summary: summary.clone(),
             entries,
         };
@@ -190,6 +243,7 @@ impl ReconcilePlanRequest {
             summary,
             differing_preview,
             metadata_only_preview,
+            plan_errors_preview,
             skipped_symlinks,
         })
     }
@@ -213,25 +267,69 @@ impl ReconcilePlanRequest {
 }
 
 fn collect_plan_join_result(
-    joined: std::result::Result<Result<ReconcileEntry>, tokio::task::JoinError>,
-    entries: &mut Vec<ReconcileEntry>,
-    progress: &mut ReconcileProgressTracker,
-    first_error: &mut Option<eyre::Report>,
+    joined: std::result::Result<PlanEntryTaskOutcome, tokio::task::JoinError>,
+    collector: &mut PlanOutcomeCollector<'_>,
 ) {
-    match joined {
-        Ok(Ok(entry)) => {
-            progress.record(entry.oracle_size);
-            entries.push(entry);
-        }
-        Ok(Err(err)) => {
-            if first_error.is_none() {
-                *first_error = Some(err);
-            }
-        }
+    let outcome = match joined {
+        Ok(outcome) => outcome,
         Err(join_err) => {
-            if first_error.is_none() {
-                *first_error = Some(eyre::eyre!("reconcile plan worker panicked: {join_err}"));
+            if collector.first_error.is_none() {
+                *collector.first_error =
+                    Some(eyre::eyre!("reconcile plan worker panicked: {join_err}"));
             }
+            return;
+        }
+    };
+
+    match outcome.result {
+        Ok(entry) => {
+            collector.progress.record(entry.oracle_size);
+            collector.entries.push(entry);
+        }
+        Err(err) => {
+            if collector.cancellation_scope.is_cancelled() {
+                return;
+            }
+            collector.progress.record(outcome.oracle_size_hint);
+            if collector.fail_fast {
+                if collector.first_error.is_none() {
+                    *collector.first_error = Some(err);
+                }
+                return;
+            }
+            let error_text = format!("{err:#}");
+            tracing::warn!(
+                entry_id = ?outcome.entry_id,
+                relative_path = outcome.relative_path.as_str(),
+                error = %error_text,
+                "Skipping entry during planning due to error"
+            );
+            collector.plan_errors.push(ReconcileFailure {
+                entry_id: outcome.entry_id,
+                relative_path: outcome.relative_path.clone(),
+                error: error_text,
+            });
+            collector.entries.push(ReconcileEntry {
+                id: outcome.entry_id,
+                relative_path: outcome.relative_path,
+                action: ReconcileAction::SkipPlanError,
+                content_differs: false,
+                timestamps_differ: false,
+                attributes_differ: false,
+                streams_differ: false,
+                oracle_size: outcome.oracle_size_hint,
+                destination_size: None,
+                first_diff_offset: None,
+                equal_bytes: 0,
+                oracle_created_unix_nanos: None,
+                destination_created_unix_nanos: None,
+                oracle_modified_unix_nanos: None,
+                destination_modified_unix_nanos: None,
+                oracle_attributes: None,
+                destination_attributes: None,
+                oracle_streams: Vec::new(),
+                destination_streams: Vec::new(),
+            });
         }
     }
 }
@@ -245,6 +343,9 @@ fn accumulate_entry_summary(
     match entry.action {
         ReconcileAction::SkipExcluded => {
             summary.excluded_count = summary.excluded_count.saturating_add(1);
+        }
+        ReconcileAction::SkipPlanError => {
+            summary.plan_error_count = summary.plan_error_count.saturating_add(1);
         }
         ReconcileAction::CreateMissing => {
             summary.missing_count = summary.missing_count.saturating_add(1);

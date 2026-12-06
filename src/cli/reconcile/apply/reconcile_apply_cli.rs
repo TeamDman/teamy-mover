@@ -45,6 +45,10 @@ pub struct ReconcileApplyArgs {
     /// Only apply entries matching these relative paths or prefixes (repeatable, like `terraform apply -target`).
     #[facet(args::named, default)]
     pub target: Vec<String>,
+
+    /// Acknowledge that the plan recorded skipped planning errors (e.g. locked files) and proceed applying remaining entries.
+    #[facet(args::named, default)]
+    pub allow_plan_errors: bool,
 }
 
 impl ReconcileApplyArgs {
@@ -68,6 +72,7 @@ impl ReconcileApplyArgs {
             missing_write_mode_override: self.missing_write_mode,
             existing_write_mode_override: self.existing_write_mode,
             targets,
+            allow_plan_errors: self.allow_plan_errors,
         }
     }
 

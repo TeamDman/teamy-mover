@@ -10,4 +10,5 @@ pub enum ReconcileAction {
     UpdateMetadataOnly,
     SkipIdentical,
     SkipExcluded,
+    SkipPlanError,
 }

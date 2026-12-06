@@ -63,6 +63,10 @@ pub struct ReconcilePlanArgs {
     /// Relative path prefixes to exclude from reconciliation (repeatable).
     #[facet(args::named, default)]
     pub exclude: Vec<String>,
+
+    /// Abort planning immediately on the first per-file error instead of recording it as skipped.
+    #[facet(args::named, default)]
+    pub fail_fast: bool,
 }
 
 impl ReconcilePlanArgs {
@@ -101,6 +105,7 @@ impl ReconcilePlanArgs {
                 streams: !self.skip_streams,
             },
             exclude_prefixes,
+            fail_fast: self.fail_fast,
         })
     }
 

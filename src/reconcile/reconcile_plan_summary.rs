@@ -10,6 +10,8 @@ pub struct ReconcilePlanSummary {
     pub metadata_only_count: u64,
     pub identical_count: u64,
     pub excluded_count: u64,
+    #[facet(default)]
+    pub plan_error_count: u64,
     pub skipped_symlink_count: u64,
     pub total_bytes_to_copy: u64,
     pub total_bytes_identical: u64,

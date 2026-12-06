@@ -54,6 +54,8 @@ pub struct ReconcileApplyRequest {
     pub existing_write_mode_override: Option<ExistingFileWriteMode>,
     #[facet(default)]
     pub targets: Vec<TargetPrefix>,
+    #[facet(default)]
+    pub allow_plan_errors: bool,
 }
 
 struct ApplyContext {
@@ -71,6 +73,7 @@ struct ApplyCounters {
     resumed_already_completed: u64,
     skipped_identical: u64,
     skipped_excluded: u64,
+    skipped_plan_errors: u64,
     skipped_overwrites: u64,
     skipped_untargeted: u64,
     quarantined_this_run: u64,
@@ -116,6 +119,24 @@ impl ReconcileApplyRequest {
         cancellation_scope: &CancellationScope,
     ) -> Result<ReconcileApplyReport> {
         let plan = ReconcilePlanV2::load(&self.plan_file)?;
+        let plan_error_entries = plan
+            .entries
+            .iter()
+            .filter(|entry| entry.action == ReconcileAction::SkipPlanError)
+            .count();
+        let total_plan_errors = plan
+            .plan_errors
+            .len()
+            .max(plan_error_entries)
+            .max(plan.summary.plan_error_count as usize);
+        if total_plan_errors > 0 && !self.allow_plan_errors {
+            bail!(
+                "plan '{}' has {} entries skipped due to planning errors (for example locked or unreadable destination files); review `plan_errors` in the plan JSON and re-run with `--allow-plan-errors` to acknowledge and apply the remaining entries",
+                self.plan_file.display(),
+                total_plan_errors
+            );
+        }
+
         let mut state = ReconcileApplyStateV1::load_or_init(&self.state_file, &self.plan_file)?;
         let mut completed_set: HashSet<ReconcileEntryId> =
             state.completed_ids.iter().copied().collect();
@@ -277,6 +298,7 @@ impl ReconcileApplyRequest {
             resumed_already_completed: counters.resumed_already_completed,
             skipped_identical: counters.skipped_identical,
             skipped_excluded: counters.skipped_excluded,
+            skipped_plan_errors: counters.skipped_plan_errors,
             skipped_overwrites: counters.skipped_overwrites,
             skipped_untargeted: counters.skipped_untargeted,
             quarantined_this_run: counters.quarantined_this_run,
@@ -403,6 +425,10 @@ fn should_skip_entry(
         }
         ReconcileAction::SkipExcluded => {
             counters.skipped_excluded = counters.skipped_excluded.saturating_add(1);
+            return true;
+        }
+        ReconcileAction::SkipPlanError => {
+            counters.skipped_plan_errors = counters.skipped_plan_errors.saturating_add(1);
             return true;
         }
         ReconcileAction::OverwriteDiffering | ReconcileAction::UpdateMetadataOnly

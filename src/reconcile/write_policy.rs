@@ -58,7 +58,8 @@ impl WritePolicy {
             }
             ReconcileAction::UpdateMetadataOnly
             | ReconcileAction::SkipIdentical
-            | ReconcileAction::SkipExcluded => Ok(WriteMetrics::default()),
+            | ReconcileAction::SkipExcluded
+            | ReconcileAction::SkipPlanError => Ok(WriteMetrics::default()),
         }
     }
 }

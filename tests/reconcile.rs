@@ -80,6 +80,7 @@ fn reconcile_plan_apply_quarantine_and_verify_end_to_end() {
                     streams: false,
                 },
                 exclude_prefixes: vec![ExcludePrefix::parse(".gemini/protected").unwrap()],
+                fail_fast: false,
             }
             .execute(&scope)?;
 
@@ -98,6 +99,7 @@ fn reconcile_plan_apply_quarantine_and_verify_end_to_end() {
                 missing_write_mode_override: None,
                 existing_write_mode_override: None,
                 targets: Vec::new(),
+                allow_plan_errors: false,
             }
             .execute(&scope)?;
             assert_eq!(first_apply.applied_this_run, 1);
@@ -112,6 +114,7 @@ fn reconcile_plan_apply_quarantine_and_verify_end_to_end() {
                 missing_write_mode_override: None,
                 existing_write_mode_override: None,
                 targets: Vec::new(),
+                allow_plan_errors: false,
             }
             .execute(&scope)?;
             assert_eq!(second_apply.resumed_already_completed, 1);
@@ -183,6 +186,7 @@ fn reconcile_in_place_patch_skips_equal_chunks() {
                 },
                 preservation: PreservationPolicy::default(),
                 exclude_prefixes: Vec::new(),
+                fail_fast: false,
             }
             .execute(&scope)?;
 
@@ -195,6 +199,7 @@ fn reconcile_in_place_patch_skips_equal_chunks() {
                 missing_write_mode_override: None,
                 existing_write_mode_override: None,
                 targets: Vec::new(),
+                allow_plan_errors: false,
             }
             .execute(&scope)?;
 
@@ -268,6 +273,7 @@ fn reconcile_replicates_timestamps_attributes_and_alternate_data_streams() {
                 },
                 preservation: PreservationPolicy::default(),
                 exclude_prefixes: Vec::new(),
+                fail_fast: false,
             }
             .execute(&scope)?;
 
@@ -283,6 +289,7 @@ fn reconcile_replicates_timestamps_attributes_and_alternate_data_streams() {
                 missing_write_mode_override: None,
                 existing_write_mode_override: None,
                 targets: Vec::new(),
+                allow_plan_errors: false,
             }
             .execute(&scope)?;
             assert_eq!(apply.applied_this_run, 1);
@@ -352,6 +359,7 @@ fn reconcile_upgrade_v1_plan_to_v2_and_update_write_policy() {
                     streams: false,
                 },
                 exclude_prefixes: Vec::new(),
+                fail_fast: false,
             }
             .execute(&scope)?;
 
@@ -381,6 +389,7 @@ fn reconcile_upgrade_v1_plan_to_v2_and_update_write_policy() {
                 missing_write_mode_override: None,
                 existing_write_mode_override: None,
                 targets: Vec::new(),
+                allow_plan_errors: false,
             }
             .execute(&scope)
             .expect_err("v1 plan must fail closed during apply until upgraded");
@@ -414,6 +423,7 @@ fn reconcile_upgrade_v1_plan_to_v2_and_update_write_policy() {
                 missing_write_mode_override: None,
                 existing_write_mode_override: None,
                 targets: Vec::new(),
+                allow_plan_errors: false,
             }
             .execute(&scope)?;
             assert_eq!(apply.applied_this_run, 2);
@@ -467,6 +477,7 @@ fn reconcile_apply_with_targets_applies_only_matching_paths() {
                     streams: false,
                 },
                 exclude_prefixes: Vec::new(),
+                fail_fast: false,
             }
             .execute(&scope)?;
 
@@ -480,6 +491,7 @@ fn reconcile_apply_with_targets_applies_only_matching_paths() {
                 missing_write_mode_override: None,
                 existing_write_mode_override: None,
                 targets: vec![TargetPrefix::parse(".codex/does-not-exist.toml").unwrap()],
+                allow_plan_errors: false,
             }
             .execute(&scope)
             .expect_err("unmatched target must fail closed");
@@ -494,6 +506,7 @@ fn reconcile_apply_with_targets_applies_only_matching_paths() {
                 missing_write_mode_override: None,
                 existing_write_mode_override: None,
                 targets: vec![TargetPrefix::parse(".codex\\config.toml").unwrap()],
+                allow_plan_errors: false,
             }
             .execute(&scope)?;
 
@@ -506,6 +519,94 @@ fn reconcile_apply_with_targets_applies_only_matching_paths() {
                 b"dest-default"
             );
             assert_eq!(fs::read(dest.join(".codex/other.toml"))?, b"dest-other");
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn reconcile_plan_records_locked_file_and_apply_requires_ack() {
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let dir = TempDir::new().unwrap();
+    let oracle = dir.path().join("oracle");
+    let dest = dir.path().join("dest");
+    let plan_file = dir.path().join("locked.plan.json");
+    let state_file = dir.path().join("locked.state.json");
+
+    fs::create_dir_all(&oracle).unwrap();
+    fs::create_dir_all(&dest).unwrap();
+    fs::write(oracle.join("ok.txt"), b"hello-ok").unwrap();
+    fs::write(oracle.join("locked.dat"), b"oracle-locked").unwrap();
+    fs::write(dest.join("locked.dat"), b"dest-locked").unwrap();
+
+    // Hold destination file with share_mode(0) so planning encounters OS sharing violation (error 32).
+    let _exclusive_lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(dest.join("locked.dat"))
+        .unwrap();
+
+    let plan_path = PlanFilePath::from_path(&plan_file);
+    let token = CancellationToken::new();
+    token
+        .with_scope(|scope| -> eyre::Result<()> {
+            let plan_report = ReconcilePlanRequest {
+                oracle_root: OraclePath::from_path(&oracle),
+                destination_root: DestinationPath::from_path(&dest),
+                plan_file: plan_path.clone(),
+                quarantine: QuarantineConfig::Disabled,
+                write_policy: WritePolicy::default(),
+                preservation: PreservationPolicy::default(),
+                exclude_prefixes: Vec::new(),
+                fail_fast: false,
+            }
+            .execute(&scope)?;
+
+            assert_eq!(plan_report.summary.total_oracle_files, 2);
+            assert_eq!(plan_report.summary.missing_count, 1);
+            assert_eq!(plan_report.summary.plan_error_count, 1);
+            assert_eq!(plan_report.plan_errors_preview.len(), 1);
+            assert_eq!(
+                plan_report.plan_errors_preview[0].relative_path.as_str(),
+                "locked.dat"
+            );
+
+            // Apply MUST refuse unless --allow-plan-errors is explicitly set.
+            let refused = ReconcileApplyRequest {
+                plan_file: plan_path.clone(),
+                state_file: StateFilePath::from_path(&state_file),
+                only_missing: false,
+                fail_fast: true,
+                quarantine_mode_override: None,
+                missing_write_mode_override: None,
+                existing_write_mode_override: None,
+                targets: Vec::new(),
+                allow_plan_errors: false,
+            }
+            .execute(&scope)
+            .expect_err("apply must refuse plans with plan_errors unless acknowledged");
+            assert!(format!("{refused:#}").contains("--allow-plan-errors"));
+
+            // With --allow-plan-errors, apply skips the locked entry and restores ok.txt cleanly.
+            let applied = ReconcileApplyRequest {
+                plan_file: plan_path,
+                state_file: StateFilePath::from_path(&state_file),
+                only_missing: false,
+                fail_fast: true,
+                quarantine_mode_override: None,
+                missing_write_mode_override: None,
+                existing_write_mode_override: None,
+                targets: Vec::new(),
+                allow_plan_errors: true,
+            }
+            .execute(&scope)?;
+            assert_eq!(applied.applied_this_run, 1);
+            assert_eq!(applied.skipped_plan_errors, 1);
+            assert_eq!(fs::read(dest.join("ok.txt"))?, b"hello-ok");
             Ok(())
         })
         .unwrap();
