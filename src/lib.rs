@@ -2,6 +2,7 @@
 #![deny(clippy::disallowed_macros)]
 
 pub mod cli;
+pub mod delete;
 mod elapsed_duration;
 pub mod logging_init;
 pub mod planning;

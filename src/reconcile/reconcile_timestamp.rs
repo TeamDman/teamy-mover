@@ -15,6 +15,11 @@ impl ReconcileTimestamp {
     }
 
     #[must_use]
+    pub const fn from_timestamp(timestamp: Timestamp) -> Self {
+        Self(timestamp)
+    }
+
+    #[must_use]
     pub const fn into_inner(self) -> Timestamp {
         self.0
     }

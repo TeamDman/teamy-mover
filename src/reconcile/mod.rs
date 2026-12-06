@@ -72,6 +72,7 @@ pub use reconcile_plan_request::ReconcilePlanRequest;
 pub use reconcile_plan_summary::ReconcilePlanSummary;
 pub use reconcile_plan_v1::RECONCILE_PLAN_V1;
 pub use reconcile_plan_v1::ReconcilePlanV1;
+pub(crate) use reconcile_plan_v1::write_json_atomic;
 pub use reconcile_plan_v2::RECONCILE_PLAN_V2;
 pub use reconcile_plan_v2::ReconcilePlanV2;
 pub use reconcile_progress_tracker::ReconcileProgressTracker;

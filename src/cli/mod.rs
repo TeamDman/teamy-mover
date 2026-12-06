@@ -1,3 +1,4 @@
+pub mod delete;
 pub mod facet_shape;
 pub mod global_args;
 pub mod output;
@@ -5,6 +6,7 @@ pub mod plan;
 pub mod reconcile;
 pub mod transfer;
 
+use crate::cli::delete::DeleteArgs;
 use crate::cli::global_args::GlobalArgs;
 use crate::cli::output::CliOutput;
 use crate::cli::plan::PlanArgs;
@@ -51,7 +53,7 @@ impl Cli {
                 transfer::TransferCommand::Receive(args) => args.invoke_early(),
                 transfer::TransferCommand::ValidateManifest(_) => Ok(None),
             },
-            Command::Plan(_) | Command::Reconcile(_) => Ok(None),
+            Command::Plan(_) | Command::Reconcile(_) | Command::Delete(_) => Ok(None),
         }
     }
 
@@ -86,6 +88,8 @@ pub enum Command {
     Plan(PlanArgs),
     /// Plan, apply, and byte-verify offline-oracle copy reconciliations.
     Reconcile(ReconcileArgs),
+    /// Plan and apply Recycle Bin or permanent deletions, and inspect/restore/purge Recycle Bin items.
+    Delete(DeleteArgs),
     /// Validate or send approved transfer inputs.
     Transfer(TransferArgs),
 }
@@ -96,6 +100,7 @@ impl Command {
         match self {
             Self::Plan(_) => "plan",
             Self::Reconcile(_) => "reconcile",
+            Self::Delete(_) => "delete",
             Self::Transfer(_) => "transfer",
         }
     }
@@ -107,6 +112,7 @@ impl Command {
         match self {
             Command::Plan(args) => args.invoke().await,
             Command::Reconcile(args) => args.invoke(&cancellation_scope).await,
+            Command::Delete(args) => args.invoke(&cancellation_scope).await,
             Command::Transfer(args) => args.invoke().await,
         }
     }
