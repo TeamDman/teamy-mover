@@ -276,7 +276,7 @@ fn plan_single_entry(
                     &dest_meta.named_streams,
                 )?;
 
-            let compare = FileByteCompareRequest::new(oracle.as_path(), destination.as_path());
+            let compare = FileByteCompareRequest::new(&oracle, &destination);
             let (content_differs, first_diff_offset, equal_bytes) =
                 match compare.execute(cancellation_scope)? {
                     FileByteCompareResult::Identical => (false, None, oracle_size),

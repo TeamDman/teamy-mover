@@ -50,7 +50,7 @@ impl ReconcileVerifyRequest {
             }
 
             let mut ok = true;
-            let compare = FileByteCompareRequest::new(oracle.as_path(), destination.as_path());
+            let compare = FileByteCompareRequest::new(&oracle, &destination);
             match compare.execute(cancellation_scope) {
                 Ok(FileByteCompareResult::Identical) => {}
                 Ok(FileByteCompareResult::Differ {

@@ -4,7 +4,7 @@ use super::file_byte_compare_request::FileByteCompareResult;
 use super::quarantine_mode::QuarantineMode;
 use super::quarantine_path::QuarantinePath;
 use super::relative_path::RelativePath;
-use super::write_mode::copy_destination_to_quarantine_verified;
+use super::write_mode::copy_file_verified;
 use chrono::Utc;
 use eyre::Context;
 use eyre::Result;
@@ -85,11 +85,7 @@ impl QuarantineConfig {
 
         match mode {
             QuarantineMode::Copy => {
-                copy_destination_to_quarantine_verified(
-                    destination,
-                    &quarantine_path,
-                    cancellation_scope,
-                )?;
+                copy_file_verified(destination, &quarantine_path, cancellation_scope)?;
                 Ok(true)
             }
             QuarantineMode::Rename => {
@@ -112,11 +108,7 @@ impl QuarantineConfig {
                             quarantine = %quarantine_path.as_path().display(),
                             "quarantine rename fell back to byte-verified copy"
                         );
-                        copy_destination_to_quarantine_verified(
-                            destination,
-                            &quarantine_path,
-                            cancellation_scope,
-                        )?;
+                        copy_file_verified(destination, &quarantine_path, cancellation_scope)?;
                         Ok(true)
                     }
                 }
@@ -133,8 +125,7 @@ fn unique_quarantine_path(
     if !base_quarantine_path.exists() {
         return Ok(Some(base_quarantine_path.clone()));
     }
-    let compare =
-        FileByteCompareRequest::new(destination.as_path(), base_quarantine_path.as_path());
+    let compare = FileByteCompareRequest::new(destination, base_quarantine_path);
     if compare.execute(cancellation_scope)? == FileByteCompareResult::Identical {
         return Ok(None);
     }

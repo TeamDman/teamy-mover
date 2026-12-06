@@ -236,7 +236,7 @@ fn verify_entry_post_apply(
     cancellation_scope: &CancellationScope,
 ) -> Result<()> {
     let rel = relative_path.as_str();
-    let compare = FileByteCompareRequest::new(oracle.as_path(), destination.as_path());
+    let compare = FileByteCompareRequest::new(oracle, destination);
     if let FileByteCompareResult::Differ {
         first_diff_offset, ..
     } = compare.execute(cancellation_scope)?

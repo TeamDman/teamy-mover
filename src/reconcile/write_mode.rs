@@ -4,7 +4,8 @@ use super::file_byte_compare_request::FileByteCompareResult;
 use super::file_byte_compare_request::read_chunk;
 use super::file_metadata_snapshot::clear_readonly_if_set;
 use super::oracle_path::OraclePath;
-use super::quarantine_path::QuarantinePath;
+use super::read_only_path::ReadOnlyPath;
+use super::write_enabled_path::WriteEnabledPath;
 use arbitrary::Arbitrary;
 use eyre::Context;
 use eyre::Result;
@@ -15,7 +16,6 @@ use std::fs::{self};
 use std::io::Seek;
 use std::io::SeekFrom;
 use std::io::Write;
-use std::path::Path;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use teamy_cancellation::CancellationScope;
@@ -59,35 +59,26 @@ impl WriteMode {
     }
 }
 
-/// Copy an existing destination file into a quarantine path, sync, and byte-verify.
+/// Copy any read-only source into a write-enabled target, sync, and byte-verify.
 ///
 /// # Errors
 /// Returns an error if IO fails, cancellation is requested, or post-copy verification mismatches.
-pub fn copy_destination_to_quarantine_verified(
-    destination: &DestinationPath,
-    quarantine: &QuarantinePath,
+pub fn copy_file_verified(
+    src: impl Into<ReadOnlyPath>,
+    dst: impl Into<WriteEnabledPath>,
     cancellation_scope: &CancellationScope,
 ) -> Result<u64> {
-    copy_file_verified_raw(
-        destination.as_path(),
-        quarantine.as_path(),
-        cancellation_scope,
-    )
-}
-
-fn copy_file_verified_raw(
-    src: &Path,
-    dst: &Path,
-    cancellation_scope: &CancellationScope,
-) -> Result<u64> {
-    if let Some(parent) = dst.parent() {
+    let src = src.into();
+    let dst = dst.into();
+    if let Some(parent) = dst.as_path().parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("failed to create directory '{}'", parent.display()))?;
     }
-    let mut reader =
-        File::open(src).with_context(|| format!("failed to open '{}'", src.display()))?;
-    let mut writer =
-        File::create(dst).with_context(|| format!("failed to create '{}'", dst.display()))?;
+    let mut reader = src
+        .open_read()
+        .with_context(|| format!("failed to open '{}'", src.display()))?;
+    let mut writer = File::create(dst.as_path())
+        .with_context(|| format!("failed to create '{}'", dst.display()))?;
     let mut buf = vec![0_u8; PATCH_CHUNK_BYTES];
     let mut total: u64 = 0;
 
@@ -108,7 +99,7 @@ fn copy_file_verified_raw(
         .with_context(|| format!("failed syncing '{}'", dst.display()))?;
     drop(writer);
 
-    let compare = FileByteCompareRequest::new(src, dst);
+    let compare = FileByteCompareRequest::new(src.clone(), dst.as_read_only());
     match compare.execute(cancellation_scope)? {
         FileByteCompareResult::Identical => Ok(total),
         FileByteCompareResult::Differ {
@@ -144,9 +135,9 @@ fn write_via_temp_rename(
         ".teamy-mover-staging-{file_name}-{}-{seq}",
         std::process::id()
     ));
+    let staged = WriteEnabledPath::from_staging_path(tmp_path.clone());
 
-    let bytes_written = match copy_file_verified_raw(oracle.as_path(), &tmp_path, cancellation_scope)
-    {
+    let bytes_written = match copy_file_verified(oracle, staged, cancellation_scope) {
         Ok(bytes) => bytes,
         Err(err) => {
             let _ = fs::remove_file(&tmp_path);
