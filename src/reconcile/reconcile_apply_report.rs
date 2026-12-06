@@ -1,11 +1,13 @@
+use super::plan_file_path::PlanFilePath;
 use super::reconcile_failure::ReconcileFailure;
+use super::state_file_path::StateFilePath;
 use facet::Facet;
 
 /// Summary report emitted by `reconcile apply`.
 #[derive(Facet, Debug)]
 pub struct ReconcileApplyReport {
-    pub plan_file: String,
-    pub state_file: String,
+    pub plan_file: PlanFilePath,
+    pub state_file: StateFilePath,
     pub completed_total: u64,
     pub applied_this_run: u64,
     pub metadata_only_applied: u64,

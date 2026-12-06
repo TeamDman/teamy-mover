@@ -2,6 +2,7 @@ use crate::cli::output::CliOutput;
 use crate::reconcile::DestinationPath;
 use crate::reconcile::ExcludePrefix;
 use crate::reconcile::OraclePath;
+use crate::reconcile::PlanFilePath;
 use crate::reconcile::PreservationPolicy;
 use crate::reconcile::QuarantineConfig;
 use crate::reconcile::QuarantineMode;
@@ -82,7 +83,7 @@ impl ReconcilePlanArgs {
         Ok(ReconcilePlanRequest {
             oracle_root: OraclePath::new(self.oracle_root),
             destination_root: DestinationPath::new(self.destination_root),
-            plan_file: self.plan_file,
+            plan_file: PlanFilePath::new(self.plan_file),
             quarantine,
             write_mode: self.write_mode,
             preservation: PreservationPolicy {

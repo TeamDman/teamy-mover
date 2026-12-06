@@ -1,6 +1,8 @@
 use crate::cli::output::CliOutput;
+use crate::reconcile::PlanFilePath;
 use crate::reconcile::QuarantineMode;
 use crate::reconcile::ReconcileApplyRequest;
+use crate::reconcile::StateFilePath;
 use crate::reconcile::WriteMode;
 use arbitrary::Arbitrary;
 use facet::Facet;
@@ -38,11 +40,12 @@ pub struct ReconcileApplyArgs {
 impl ReconcileApplyArgs {
     #[must_use]
     pub fn into_request(self) -> ReconcileApplyRequest {
+        let plan_file = PlanFilePath::new(self.plan_file);
         let state_file = self
             .state_file
-            .unwrap_or_else(|| format!("{}.state.json", self.plan_file));
+            .map_or_else(|| plan_file.default_state_file(), StateFilePath::new);
         ReconcileApplyRequest {
-            plan_file: self.plan_file,
+            plan_file,
             state_file,
             only_missing: self.only_missing,
             fail_fast: self.fail_fast,

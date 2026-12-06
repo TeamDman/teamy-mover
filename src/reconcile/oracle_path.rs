@@ -1,3 +1,4 @@
+use super::relative_path::RelativePath;
 use eyre::Context;
 use eyre::Result;
 use facet::Facet;
@@ -26,8 +27,8 @@ impl OraclePath {
     }
 
     #[must_use]
-    pub fn join_relative(&self, relative_path: &str) -> Self {
-        Self::from_path(&self.as_path().join(relative_path))
+    pub fn join_relative(&self, relative_path: &RelativePath) -> Self {
+        Self::from_path(&self.as_path().join(relative_path.as_str()))
     }
 
     /// Canonicalize this oracle path on disk.

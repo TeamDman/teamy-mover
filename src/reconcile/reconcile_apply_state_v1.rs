@@ -1,12 +1,13 @@
+use super::plan_file_path::PlanFilePath;
 use super::reconcile_failure::ReconcileFailure;
 use super::reconcile_plan_v1::write_json_atomic;
+use super::state_file_path::StateFilePath;
 use chrono::Utc;
 use eyre::Context;
 use eyre::Result;
 use eyre::bail;
 use facet::Facet;
 use std::fs;
-use std::path::Path;
 
 pub const RECONCILE_APPLY_STATE_V1: u32 = 1;
 
@@ -15,7 +16,7 @@ pub const RECONCILE_APPLY_STATE_V1: u32 = 1;
 #[facet(deny_unknown_fields)]
 pub struct ReconcileApplyStateV1 {
     pub version: u32,
-    pub plan_file: String,
+    pub plan_file: PlanFilePath,
     pub updated_at: String,
     pub completed_ids: Vec<u64>,
     pub failed: Vec<ReconcileFailure>,
@@ -26,21 +27,22 @@ impl ReconcileApplyStateV1 {
     ///
     /// # Errors
     /// Returns an error if an existing state file cannot be parsed or has an unsupported version.
-    pub fn load_or_init(state_file: &Path, plan_file: &Path) -> Result<Self> {
-        if !state_file.exists() {
+    pub fn load_or_init(state_file: &StateFilePath, plan_file: &PlanFilePath) -> Result<Self> {
+        let state_path = state_file.as_path();
+        if !state_path.exists() {
             return Ok(Self {
                 version: RECONCILE_APPLY_STATE_V1,
-                plan_file: plan_file.to_string_lossy().into_owned(),
+                plan_file: plan_file.clone(),
                 updated_at: Utc::now().to_rfc3339(),
                 completed_ids: Vec::new(),
                 failed: Vec::new(),
             });
         }
-        let raw = fs::read_to_string(state_file).with_context(|| {
-            format!("failed to read reconcile state '{}'", state_file.display())
+        let raw = fs::read_to_string(state_path).with_context(|| {
+            format!("failed to read reconcile state '{}'", state_path.display())
         })?;
         let state: Self = facet_json::from_str(&raw).with_context(|| {
-            format!("failed to parse reconcile state '{}'", state_file.display())
+            format!("failed to parse reconcile state '{}'", state_path.display())
         })?;
         if state.version != RECONCILE_APPLY_STATE_V1 {
             bail!(
@@ -56,8 +58,8 @@ impl ReconcileApplyStateV1 {
     ///
     /// # Errors
     /// Returns an error if serialization or atomic file replacement fails.
-    pub fn save_atomic(&mut self, state_file: &Path) -> Result<()> {
+    pub fn save_atomic(&mut self, state_file: &StateFilePath) -> Result<()> {
         self.updated_at = Utc::now().to_rfc3339();
-        write_json_atomic(state_file, self)
+        write_json_atomic(state_file.as_path(), self)
     }
 }

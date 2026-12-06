@@ -3,6 +3,7 @@ use teamy_cancellation::CancellationToken;
 use teamy_mover::reconcile::DestinationPath;
 use teamy_mover::reconcile::ExcludePrefix;
 use teamy_mover::reconcile::OraclePath;
+use teamy_mover::reconcile::PlanFilePath;
 use teamy_mover::reconcile::PreservationPolicy;
 use teamy_mover::reconcile::QuarantineConfig;
 use teamy_mover::reconcile::QuarantineMode;
@@ -11,6 +12,7 @@ use teamy_mover::reconcile::ReconcileApplyRequest;
 use teamy_mover::reconcile::ReconcileFailure;
 use teamy_mover::reconcile::ReconcilePlanRequest;
 use teamy_mover::reconcile::ReconcileVerifyRequest;
+use teamy_mover::reconcile::StateFilePath;
 use teamy_mover::reconcile::WriteMode;
 use tempfile::TempDir;
 
@@ -54,7 +56,7 @@ fn reconcile_plan_apply_quarantine_and_verify_end_to_end() {
             let plan_report = ReconcilePlanRequest {
                 oracle_root: OraclePath::from_path(&oracle),
                 destination_root: DestinationPath::from_path(&dest),
-                plan_file: plan_file.to_string_lossy().into_owned(),
+                plan_file: PlanFilePath::from_path(&plan_file),
                 quarantine: QuarantineConfig::Enabled {
                     root: QuarantinePath::from_path(&quarantine),
                     mode: QuarantineMode::Copy,
@@ -76,8 +78,8 @@ fn reconcile_plan_apply_quarantine_and_verify_end_to_end() {
             assert_eq!(plan_report.summary.excluded_count, 1);
 
             let first_apply = ReconcileApplyRequest {
-                plan_file: plan_file.to_string_lossy().into_owned(),
-                state_file: state_file.to_string_lossy().into_owned(),
+                plan_file: PlanFilePath::from_path(&plan_file),
+                state_file: StateFilePath::from_path(&state_file),
                 only_missing: true,
                 fail_fast: true,
                 quarantine_mode_override: None,
@@ -88,8 +90,8 @@ fn reconcile_plan_apply_quarantine_and_verify_end_to_end() {
             assert_eq!(first_apply.skipped_overwrites, 1);
 
             let second_apply = ReconcileApplyRequest {
-                plan_file: plan_file.to_string_lossy().into_owned(),
-                state_file: state_file.to_string_lossy().into_owned(),
+                plan_file: PlanFilePath::from_path(&plan_file),
+                state_file: StateFilePath::from_path(&state_file),
                 only_missing: false,
                 fail_fast: true,
                 quarantine_mode_override: None,
@@ -114,7 +116,7 @@ fn reconcile_plan_apply_quarantine_and_verify_end_to_end() {
             );
 
             let verify = ReconcileVerifyRequest {
-                plan_file: plan_file.to_string_lossy().into_owned(),
+                plan_file: PlanFilePath::from_path(&plan_file),
             }
             .execute(&scope)?;
             assert!(verify.all_verified);
@@ -154,7 +156,7 @@ fn reconcile_in_place_patch_skips_equal_chunks() {
             ReconcilePlanRequest {
                 oracle_root: OraclePath::from_path(&oracle),
                 destination_root: DestinationPath::from_path(&dest),
-                plan_file: plan_file.to_string_lossy().into_owned(),
+                plan_file: PlanFilePath::from_path(&plan_file),
                 quarantine: QuarantineConfig::Enabled {
                     root: QuarantinePath::from_path(&quarantine),
                     mode: QuarantineMode::Copy,
@@ -166,8 +168,8 @@ fn reconcile_in_place_patch_skips_equal_chunks() {
             .execute(&scope)?;
 
             let apply = ReconcileApplyRequest {
-                plan_file: plan_file.to_string_lossy().into_owned(),
-                state_file: state_file.to_string_lossy().into_owned(),
+                plan_file: PlanFilePath::from_path(&plan_file),
+                state_file: StateFilePath::from_path(&state_file),
                 only_missing: false,
                 fail_fast: true,
                 quarantine_mode_override: None,
@@ -181,7 +183,7 @@ fn reconcile_in_place_patch_skips_equal_chunks() {
             assert_eq!(fs::read(quarantine.join("big.bin"))?, dest_bytes);
 
             let verify = ReconcileVerifyRequest {
-                plan_file: plan_file.to_string_lossy().into_owned(),
+                plan_file: PlanFilePath::from_path(&plan_file),
             }
             .execute(&scope)?;
             assert!(verify.all_verified);
@@ -237,7 +239,7 @@ fn reconcile_replicates_timestamps_attributes_and_alternate_data_streams() {
             let plan = ReconcilePlanRequest {
                 oracle_root: OraclePath::from_path(&oracle),
                 destination_root: DestinationPath::from_path(&dest),
-                plan_file: plan_file.to_string_lossy().into_owned(),
+                plan_file: PlanFilePath::from_path(&plan_file),
                 quarantine: QuarantineConfig::Disabled,
                 write_mode: WriteMode::TempRename,
                 preservation: PreservationPolicy::default(),
@@ -249,8 +251,8 @@ fn reconcile_replicates_timestamps_attributes_and_alternate_data_streams() {
             assert_eq!(plan.summary.differing_count, 0);
 
             let apply = ReconcileApplyRequest {
-                plan_file: plan_file.to_string_lossy().into_owned(),
-                state_file: state_file.to_string_lossy().into_owned(),
+                plan_file: PlanFilePath::from_path(&plan_file),
+                state_file: StateFilePath::from_path(&state_file),
                 only_missing: false,
                 fail_fast: true,
                 quarantine_mode_override: None,
@@ -268,7 +270,7 @@ fn reconcile_replicates_timestamps_attributes_and_alternate_data_streams() {
             assert!(!std::path::Path::new(&format!("{}:StaleStream", dest_file.display())).exists());
 
             let verify = ReconcileVerifyRequest {
-                plan_file: plan_file.to_string_lossy().into_owned(),
+                plan_file: PlanFilePath::from_path(&plan_file),
             }
             .execute(&scope)?;
             assert!(verify.all_verified);

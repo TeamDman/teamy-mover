@@ -5,6 +5,7 @@ use super::file_byte_compare_request::FileByteCompareResult;
 use super::file_metadata_snapshot::FileMetadataSnapshot;
 use super::file_metadata_snapshot::named_streams_differ;
 use super::oracle_path::OraclePath;
+use super::plan_file_path::PlanFilePath;
 use super::preservation_policy::PreservationPolicy;
 use super::quarantine_config::QuarantineConfig;
 use super::reconcile_action::ReconcileAction;
@@ -13,6 +14,7 @@ use super::reconcile_plan_report::ReconcilePlanReport;
 use super::reconcile_plan_summary::ReconcilePlanSummary;
 use super::reconcile_plan_v1::RECONCILE_PLAN_V1;
 use super::reconcile_plan_v1::ReconcilePlanV1;
+use super::relative_path::RelativePath;
 use super::write_mode::WriteMode;
 use chrono::Utc;
 use eyre::Context;
@@ -20,7 +22,6 @@ use eyre::Result;
 use eyre::bail;
 use facet::Facet;
 use std::fs;
-use std::path::Path;
 use std::path::PathBuf;
 use teamy_cancellation::CancellationScope;
 
@@ -30,7 +31,7 @@ use teamy_cancellation::CancellationScope;
 pub struct ReconcilePlanRequest {
     pub oracle_root: OraclePath,
     pub destination_root: DestinationPath,
-    pub plan_file: String,
+    pub plan_file: PlanFilePath,
     pub quarantine: QuarantineConfig,
     pub write_mode: WriteMode,
     pub preservation: PreservationPolicy,
@@ -43,8 +44,8 @@ struct PlanWalkContext<'a> {
     exclude_prefixes: &'a [ExcludePrefix],
     preservation: PreservationPolicy,
     summary: ReconcilePlanSummary,
-    differing_preview: Vec<String>,
-    metadata_only_preview: Vec<String>,
+    differing_preview: Vec<RelativePath>,
+    metadata_only_preview: Vec<RelativePath>,
 }
 
 impl ReconcilePlanRequest {
@@ -116,7 +117,7 @@ impl ReconcilePlanRequest {
             summary: summary.clone(),
             entries,
         };
-        plan.save_atomic(Path::new(&self.plan_file))?;
+        plan.save_atomic(&self.plan_file)?;
 
         Ok(ReconcilePlanReport {
             plan_file: self.plan_file.clone(),
@@ -133,17 +134,10 @@ impl ReconcilePlanRequest {
     }
 }
 
-fn normalize_relative_path(path: &Path) -> String {
-    path.to_string_lossy()
-        .replace('\\', "/")
-        .trim_start_matches('/')
-        .to_string()
-}
-
 fn collect_oracle_files(
     oracle_root: &OraclePath,
     cancellation_scope: &CancellationScope,
-) -> Result<(Vec<String>, Vec<String>)> {
+) -> Result<(Vec<RelativePath>, Vec<RelativePath>)> {
     let root_path = oracle_root.as_path();
     let mut files = Vec::new();
     let mut symlinks = Vec::new();
@@ -173,14 +167,14 @@ fn collect_oracle_files(
                     root_path.display()
                 )
             })?;
-            let rel_str = normalize_relative_path(rel);
+            let rel_path = RelativePath::from_relative_path(rel);
             let file_type = meta.file_type();
             if file_type.is_symlink() {
-                symlinks.push(rel_str);
+                symlinks.push(rel_path);
             } else if file_type.is_dir() {
                 stack.push(path);
             } else if file_type.is_file() {
-                files.push(rel_str);
+                files.push(rel_path);
             }
         }
     }
@@ -193,7 +187,7 @@ fn collect_oracle_files(
 fn plan_single_entry(
     ctx: &mut PlanWalkContext<'_>,
     id: u64,
-    relative_path: String,
+    relative_path: RelativePath,
     cancellation_scope: &CancellationScope,
 ) -> Result<ReconcileEntry> {
     let oracle = ctx.oracle_root.join_relative(&relative_path);

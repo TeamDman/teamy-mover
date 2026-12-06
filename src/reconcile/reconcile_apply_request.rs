@@ -5,6 +5,7 @@ use super::file_metadata_snapshot::FileMetadataSnapshot;
 use super::file_metadata_snapshot::named_streams_differ;
 use super::file_metadata_snapshot::sync_named_streams;
 use super::oracle_path::OraclePath;
+use super::plan_file_path::PlanFilePath;
 use super::preservation_policy::PreservationPolicy;
 use super::quarantine_config::QuarantineConfig;
 use super::quarantine_mode::QuarantineMode;
@@ -14,21 +15,22 @@ use super::reconcile_apply_state_v1::ReconcileApplyStateV1;
 use super::reconcile_entry::ReconcileEntry;
 use super::reconcile_failure::ReconcileFailure;
 use super::reconcile_plan_v1::ReconcilePlanV1;
+use super::relative_path::RelativePath;
+use super::state_file_path::StateFilePath;
 use super::write_mode::WriteMetrics;
 use super::write_mode::WriteMode;
 use eyre::Result;
 use eyre::bail;
 use facet::Facet;
 use std::collections::HashSet;
-use std::path::Path;
 use teamy_cancellation::CancellationScope;
 
 /// Serializable domain request to apply a saved v1 reconcile plan with resumable checkpoints.
 #[derive(Facet, Clone, Debug, PartialEq, Eq)]
 #[facet(deny_unknown_fields)]
 pub struct ReconcileApplyRequest {
-    pub plan_file: String,
-    pub state_file: String,
+    pub plan_file: PlanFilePath,
+    pub state_file: StateFilePath,
     pub only_missing: bool,
     pub fail_fast: bool,
     #[facet(default)]
@@ -65,10 +67,8 @@ impl ReconcileApplyRequest {
     /// # Errors
     /// Returns an error if plan/state persistence fails, overrides are invalid, or `--fail-fast` triggers.
     pub fn execute(&self, cancellation_scope: &CancellationScope) -> Result<ReconcileApplyReport> {
-        let plan_path = Path::new(&self.plan_file);
-        let state_path = Path::new(&self.state_file);
-        let plan = ReconcilePlanV1::load(plan_path)?;
-        let mut state = ReconcileApplyStateV1::load_or_init(state_path, plan_path)?;
+        let plan = ReconcilePlanV1::load(&self.plan_file)?;
+        let mut state = ReconcileApplyStateV1::load_or_init(&self.state_file, &self.plan_file)?;
         let mut completed_set: HashSet<u64> = state.completed_ids.iter().copied().collect();
         state.failed.clear();
 
@@ -112,7 +112,7 @@ impl ReconcileApplyRequest {
                     counters.applied_this_run = counters.applied_this_run.saturating_add(1);
                     completed_set.insert(entry.id);
                     state.completed_ids.push(entry.id);
-                    state.save_atomic(state_path)?;
+                    state.save_atomic(&self.state_file)?;
                 }
                 Err(err) => {
                     if cancellation_scope.is_cancelled() {
@@ -124,7 +124,7 @@ impl ReconcileApplyRequest {
                         relative_path: entry.relative_path.clone(),
                         error: format!("{err:#}"),
                     });
-                    state.save_atomic(state_path)?;
+                    state.save_atomic(&self.state_file)?;
                     if self.fail_fast {
                         return Err(err);
                     }
@@ -132,7 +132,7 @@ impl ReconcileApplyRequest {
             }
         }
 
-        state.save_atomic(state_path)?;
+        state.save_atomic(&self.state_file)?;
 
         Ok(ReconcileApplyReport {
             plan_file: self.plan_file.clone(),
@@ -231,24 +231,25 @@ fn apply_single_entry(
 fn verify_entry_post_apply(
     oracle: &OraclePath,
     destination: &DestinationPath,
-    relative_path: &str,
+    relative_path: &RelativePath,
     preservation: PreservationPolicy,
     cancellation_scope: &CancellationScope,
 ) -> Result<()> {
+    let rel = relative_path.as_str();
     let compare = FileByteCompareRequest::new(oracle.as_path(), destination.as_path());
     if let FileByteCompareResult::Differ {
         first_diff_offset, ..
     } = compare.execute(cancellation_scope)?
     {
-        bail!("post-apply byte mismatch for '{relative_path}' at offset {first_diff_offset}");
+        bail!("post-apply byte mismatch for '{rel}' at offset {first_diff_offset}");
     }
     let oracle_meta = FileMetadataSnapshot::capture(oracle.as_path(), preservation.streams)?;
     let dest_meta = FileMetadataSnapshot::capture(destination.as_path(), preservation.streams)?;
     if preservation.timestamps && oracle_meta.timestamps_differ_from(&dest_meta) {
-        bail!("post-apply timestamp mismatch for '{relative_path}'");
+        bail!("post-apply timestamp mismatch for '{rel}'");
     }
     if preservation.attributes && oracle_meta.attributes_differ_from(&dest_meta) {
-        bail!("post-apply attribute mismatch for '{relative_path}'");
+        bail!("post-apply attribute mismatch for '{rel}'");
     }
     if preservation.streams
         && named_streams_differ(
@@ -258,7 +259,7 @@ fn verify_entry_post_apply(
             &dest_meta.named_streams,
         )?
     {
-        bail!("post-apply alternate data stream mismatch for '{relative_path}'");
+        bail!("post-apply alternate data stream mismatch for '{rel}'");
     }
     Ok(())
 }

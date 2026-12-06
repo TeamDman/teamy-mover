@@ -1,4 +1,5 @@
 use crate::cli::output::CliOutput;
+use crate::reconcile::PlanFilePath;
 use crate::reconcile::ReconcileVerifyRequest;
 use arbitrary::Arbitrary;
 use facet::Facet;
@@ -17,7 +18,7 @@ impl ReconcileVerifyArgs {
     #[must_use]
     pub fn into_request(self) -> ReconcileVerifyRequest {
         ReconcileVerifyRequest {
-            plan_file: self.plan_file,
+            plan_file: PlanFilePath::new(self.plan_file),
         }
     }
 

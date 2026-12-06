@@ -1,3 +1,4 @@
+use super::relative_path::RelativePath;
 use facet::Facet;
 
 /// Normalized, case-insensitive relative path prefix used to exclude subtrees or files.
@@ -28,8 +29,8 @@ impl ExcludePrefix {
 
     /// Returns `true` if `relative_path` equals this prefix or sits beneath it (case-insensitive).
     #[must_use]
-    pub fn matches(&self, relative_path: &str) -> bool {
-        let rel_lower = relative_path.to_ascii_lowercase();
+    pub fn matches(&self, relative_path: &RelativePath) -> bool {
+        let rel_lower = relative_path.as_str().to_ascii_lowercase();
         let pref_lower = self.0.to_ascii_lowercase();
         rel_lower == pref_lower || rel_lower.starts_with(&format!("{pref_lower}/"))
     }

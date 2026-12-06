@@ -1,10 +1,12 @@
 use super::destination_path::DestinationPath;
 use super::exclude_prefix::ExcludePrefix;
 use super::oracle_path::OraclePath;
+use super::plan_file_path::PlanFilePath;
 use super::preservation_policy::PreservationPolicy;
 use super::quarantine_config::QuarantineConfig;
 use super::reconcile_entry::ReconcileEntry;
 use super::reconcile_plan_summary::ReconcilePlanSummary;
+use super::relative_path::RelativePath;
 use super::write_mode::WriteMode;
 use eyre::Context;
 use eyre::Result;
@@ -32,7 +34,7 @@ pub struct ReconcilePlanV1 {
     pub write_mode: WriteMode,
     pub preservation: PreservationPolicy,
     pub exclude_prefixes: Vec<ExcludePrefix>,
-    pub skipped_symlinks: Vec<String>,
+    pub skipped_symlinks: Vec<RelativePath>,
     pub summary: ReconcilePlanSummary,
     pub entries: Vec<ReconcileEntry>,
 }
@@ -42,7 +44,8 @@ impl ReconcilePlanV1 {
     ///
     /// # Errors
     /// Returns an error if reading, parsing, or version validation fails.
-    pub fn load(path: &Path) -> Result<Self> {
+    pub fn load(plan_file: &PlanFilePath) -> Result<Self> {
+        let path = plan_file.as_path();
         let raw = fs::read_to_string(path)
             .with_context(|| format!("failed to read reconcile plan '{}'", path.display()))?;
         let plan: Self = facet_json::from_str(&raw)
@@ -61,8 +64,8 @@ impl ReconcilePlanV1 {
     ///
     /// # Errors
     /// Returns an error if serialization or atomic file replacement fails.
-    pub fn save_atomic(&self, path: &Path) -> Result<()> {
-        write_json_atomic(path, self)
+    pub fn save_atomic(&self, plan_file: &PlanFilePath) -> Result<()> {
+        write_json_atomic(plan_file.as_path(), self)
     }
 }
 

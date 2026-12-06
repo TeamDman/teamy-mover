@@ -1,4 +1,5 @@
 use super::reconcile_action::ReconcileAction;
+use super::relative_path::RelativePath;
 use facet::Facet;
 
 /// One file-level reconciliation decision in a versioned plan.
@@ -6,7 +7,7 @@ use facet::Facet;
 #[facet(deny_unknown_fields)]
 pub struct ReconcileEntry {
     pub id: u64,
-    pub relative_path: String,
+    pub relative_path: RelativePath,
     pub action: ReconcileAction,
     pub content_differs: bool,
     pub timestamps_differ: bool,

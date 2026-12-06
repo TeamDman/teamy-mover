@@ -3,6 +3,7 @@ use super::file_byte_compare_request::FileByteCompareRequest;
 use super::file_byte_compare_request::FileByteCompareResult;
 use super::quarantine_mode::QuarantineMode;
 use super::quarantine_path::QuarantinePath;
+use super::relative_path::RelativePath;
 use super::write_mode::copy_destination_to_quarantine_verified;
 use chrono::Utc;
 use eyre::Context;
@@ -57,7 +58,7 @@ impl QuarantineConfig {
     pub fn quarantine_if_enabled(
         &self,
         destination: &DestinationPath,
-        relative_path: &str,
+        relative_path: &RelativePath,
         cancellation_scope: &CancellationScope,
     ) -> Result<bool> {
         let Self::Enabled { root, mode } = self else {
