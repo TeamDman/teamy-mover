@@ -9,7 +9,6 @@ use eyre::Context;
 use eyre::Result;
 use facet::Facet;
 use std::fs;
-use std::path::Path;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use teamy_cancellation::CancellationScope;
@@ -25,7 +24,10 @@ pub enum QuarantineConfig {
     #[default]
     Disabled,
     /// Quarantine overwritten destination files into `root` using `mode`.
-    Enabled { root: String, mode: QuarantineMode },
+    Enabled {
+        root: QuarantinePath,
+        mode: QuarantineMode,
+    },
 }
 
 impl QuarantineConfig {
@@ -65,7 +67,7 @@ impl QuarantineConfig {
             return Ok(false);
         }
 
-        let target = QuarantinePath::from_root_and_relative(Path::new(root), relative_path);
+        let target = root.join_relative(relative_path);
         let Some(quarantine_path) =
             unique_quarantine_path(&target, destination, cancellation_scope)?
         else {

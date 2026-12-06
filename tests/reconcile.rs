@@ -1,8 +1,12 @@
 use std::fs;
 use teamy_cancellation::CancellationToken;
+use teamy_mover::reconcile::DestinationPath;
+use teamy_mover::reconcile::ExcludePrefix;
+use teamy_mover::reconcile::OraclePath;
 use teamy_mover::reconcile::PreservationPolicy;
 use teamy_mover::reconcile::QuarantineConfig;
 use teamy_mover::reconcile::QuarantineMode;
+use teamy_mover::reconcile::QuarantinePath;
 use teamy_mover::reconcile::ReconcileApplyRequest;
 use teamy_mover::reconcile::ReconcileFailure;
 use teamy_mover::reconcile::ReconcilePlanRequest;
@@ -48,11 +52,11 @@ fn reconcile_plan_apply_quarantine_and_verify_end_to_end() {
     token
         .with_scope(|scope| -> eyre::Result<()> {
             let plan_report = ReconcilePlanRequest {
-                oracle_root: oracle.to_string_lossy().into_owned(),
-                destination_root: dest.to_string_lossy().into_owned(),
+                oracle_root: OraclePath::from_path(&oracle),
+                destination_root: DestinationPath::from_path(&dest),
                 plan_file: plan_file.to_string_lossy().into_owned(),
                 quarantine: QuarantineConfig::Enabled {
-                    root: quarantine.to_string_lossy().into_owned(),
+                    root: QuarantinePath::from_path(&quarantine),
                     mode: QuarantineMode::Copy,
                 },
                 write_mode: WriteMode::TempRename,
@@ -61,7 +65,7 @@ fn reconcile_plan_apply_quarantine_and_verify_end_to_end() {
                     attributes: false,
                     streams: false,
                 },
-                exclude_prefixes: vec![".gemini/protected".to_string()],
+                exclude_prefixes: vec![ExcludePrefix::parse(".gemini/protected").unwrap()],
             }
             .execute(&scope)?;
 
@@ -148,11 +152,11 @@ fn reconcile_in_place_patch_skips_equal_chunks() {
     token
         .with_scope(|scope| -> eyre::Result<()> {
             ReconcilePlanRequest {
-                oracle_root: oracle.to_string_lossy().into_owned(),
-                destination_root: dest.to_string_lossy().into_owned(),
+                oracle_root: OraclePath::from_path(&oracle),
+                destination_root: DestinationPath::from_path(&dest),
                 plan_file: plan_file.to_string_lossy().into_owned(),
                 quarantine: QuarantineConfig::Enabled {
-                    root: quarantine.to_string_lossy().into_owned(),
+                    root: QuarantinePath::from_path(&quarantine),
                     mode: QuarantineMode::Copy,
                 },
                 write_mode: WriteMode::InPlacePatch,
@@ -231,8 +235,8 @@ fn reconcile_replicates_timestamps_attributes_and_alternate_data_streams() {
     token
         .with_scope(|scope| -> eyre::Result<()> {
             let plan = ReconcilePlanRequest {
-                oracle_root: oracle.to_string_lossy().into_owned(),
-                destination_root: dest.to_string_lossy().into_owned(),
+                oracle_root: OraclePath::from_path(&oracle),
+                destination_root: DestinationPath::from_path(&dest),
                 plan_file: plan_file.to_string_lossy().into_owned(),
                 quarantine: QuarantineConfig::Disabled,
                 write_mode: WriteMode::TempRename,

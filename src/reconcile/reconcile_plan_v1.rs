@@ -1,3 +1,6 @@
+use super::destination_path::DestinationPath;
+use super::exclude_prefix::ExcludePrefix;
+use super::oracle_path::OraclePath;
 use super::preservation_policy::PreservationPolicy;
 use super::quarantine_config::QuarantineConfig;
 use super::reconcile_entry::ReconcileEntry;
@@ -23,12 +26,12 @@ static ATOMIC_WRITE_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 pub struct ReconcilePlanV1 {
     pub version: u32,
     pub created_at: String,
-    pub oracle_root: String,
-    pub destination_root: String,
+    pub oracle_root: OraclePath,
+    pub destination_root: DestinationPath,
     pub quarantine: QuarantineConfig,
     pub write_mode: WriteMode,
     pub preservation: PreservationPolicy,
-    pub exclude_prefixes: Vec<String>,
+    pub exclude_prefixes: Vec<ExcludePrefix>,
     pub skipped_symlinks: Vec<String>,
     pub summary: ReconcilePlanSummary,
     pub entries: Vec<ReconcileEntry>,

@@ -1,9 +1,7 @@
-use super::destination_path::DestinationPath;
 use super::file_byte_compare_request::FileByteCompareRequest;
 use super::file_byte_compare_request::FileByteCompareResult;
 use super::file_metadata_snapshot::FileMetadataSnapshot;
 use super::file_metadata_snapshot::named_streams_differ;
-use super::oracle_path::OraclePath;
 use super::reconcile_action::ReconcileAction;
 use super::reconcile_failure::ReconcileFailure;
 use super::reconcile_plan_v1::ReconcilePlanV1;
@@ -27,8 +25,6 @@ impl ReconcileVerifyRequest {
     /// Returns an error if the plan cannot be loaded or cancellation is requested.
     pub fn execute(&self, cancellation_scope: &CancellationScope) -> Result<ReconcileVerifyReport> {
         let plan = ReconcilePlanV1::load(Path::new(&self.plan_file))?;
-        let oracle_root = Path::new(&plan.oracle_root);
-        let destination_root = Path::new(&plan.destination_root);
         let preservation = plan.preservation;
 
         let mut verified_identical: u64 = 0;
@@ -46,9 +42,8 @@ impl ReconcileVerifyRequest {
                 continue;
             }
 
-            let oracle = OraclePath::from_root_and_relative(oracle_root, &entry.relative_path);
-            let destination =
-                DestinationPath::from_root_and_relative(destination_root, &entry.relative_path);
+            let oracle = plan.oracle_root.join_relative(&entry.relative_path);
+            let destination = plan.destination_root.join_relative(&entry.relative_path);
             if !destination.exists() {
                 missing_at_destination.push(entry.relative_path.clone());
                 continue;

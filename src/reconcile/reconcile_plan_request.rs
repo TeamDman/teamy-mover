@@ -1,4 +1,5 @@
 use super::destination_path::DestinationPath;
+use super::exclude_prefix::ExcludePrefix;
 use super::file_byte_compare_request::FileByteCompareRequest;
 use super::file_byte_compare_request::FileByteCompareResult;
 use super::file_metadata_snapshot::FileMetadataSnapshot;
@@ -27,19 +28,19 @@ use teamy_cancellation::CancellationScope;
 #[derive(Facet, Clone, Debug, PartialEq, Eq)]
 #[facet(deny_unknown_fields)]
 pub struct ReconcilePlanRequest {
-    pub oracle_root: String,
-    pub destination_root: String,
+    pub oracle_root: OraclePath,
+    pub destination_root: DestinationPath,
     pub plan_file: String,
     pub quarantine: QuarantineConfig,
     pub write_mode: WriteMode,
     pub preservation: PreservationPolicy,
-    pub exclude_prefixes: Vec<String>,
+    pub exclude_prefixes: Vec<ExcludePrefix>,
 }
 
 struct PlanWalkContext<'a> {
-    oracle_root: &'a Path,
-    destination_root: &'a Path,
-    exclude_prefixes: &'a [String],
+    oracle_root: &'a OraclePath,
+    destination_root: &'a DestinationPath,
+    exclude_prefixes: &'a [ExcludePrefix],
     preservation: PreservationPolicy,
     summary: ReconcilePlanSummary,
     differing_preview: Vec<String>,
@@ -52,50 +53,32 @@ impl ReconcilePlanRequest {
     /// # Errors
     /// Returns an error if roots are invalid, IO fails, or cancellation is requested.
     pub fn execute(&self, cancellation_scope: &CancellationScope) -> Result<ReconcilePlanReport> {
-        let oracle_input = Path::new(&self.oracle_root);
-        let destination_input = Path::new(&self.destination_root);
-        if !oracle_input.is_dir() {
+        if !self.oracle_root.is_dir() {
             bail!(
                 "oracle_root '{}' does not exist or is not a directory",
-                oracle_input.display()
+                self.oracle_root.as_str()
             );
         }
-        if !destination_input.is_dir() {
+        if !self.destination_root.is_dir() {
             bail!(
                 "destination_root '{}' does not exist or is not a directory",
-                destination_input.display()
+                self.destination_root.as_str()
             );
         }
 
-        let oracle_root = fs::canonicalize(oracle_input).with_context(|| {
-            format!(
-                "failed to canonicalize oracle_root '{}'",
-                oracle_input.display()
-            )
-        })?;
-        let destination_root = fs::canonicalize(destination_input).with_context(|| {
-            format!(
-                "failed to canonicalize destination_root '{}'",
-                destination_input.display()
-            )
-        })?;
-        if oracle_root == destination_root {
+        let oracle_root = self.oracle_root.canonicalize()?;
+        let destination_root = self.destination_root.canonicalize()?;
+        if oracle_root.as_path() == destination_root.as_path() {
             bail!("oracle_root and destination_root must not be the same directory");
         }
 
-        let exclude_prefixes: Vec<String> = self
-            .exclude_prefixes
-            .iter()
-            .map(|prefix| normalize_exclude_prefix(prefix))
-            .filter(|prefix| !prefix.is_empty())
-            .collect();
         let (oracle_files, skipped_symlinks) =
             collect_oracle_files(&oracle_root, cancellation_scope)?;
 
         let mut ctx = PlanWalkContext {
             oracle_root: &oracle_root,
             destination_root: &destination_root,
-            exclude_prefixes: &exclude_prefixes,
+            exclude_prefixes: &self.exclude_prefixes,
             preservation: self.preservation,
             summary: ReconcilePlanSummary {
                 total_oracle_files: oracle_files.len() as u64,
@@ -123,12 +106,12 @@ impl ReconcilePlanRequest {
         let plan = ReconcilePlanV1 {
             version: RECONCILE_PLAN_V1,
             created_at: Utc::now().to_rfc3339(),
-            oracle_root: oracle_root.to_string_lossy().into_owned(),
-            destination_root: destination_root.to_string_lossy().into_owned(),
+            oracle_root,
+            destination_root,
             quarantine: self.quarantine.clone(),
             write_mode: self.write_mode,
             preservation: self.preservation,
-            exclude_prefixes,
+            exclude_prefixes: self.exclude_prefixes.clone(),
             skipped_symlinks: skipped_symlinks.clone(),
             summary: summary.clone(),
             entries,
@@ -157,32 +140,14 @@ fn normalize_relative_path(path: &Path) -> String {
         .to_string()
 }
 
-fn normalize_exclude_prefix(prefix: &str) -> String {
-    prefix
-        .trim()
-        .replace('\\', "/")
-        .trim_matches('/')
-        .to_string()
-}
-
-fn is_excluded(relative_path: &str, exclude_prefixes: &[String]) -> bool {
-    let rel_lower = relative_path.to_ascii_lowercase();
-    exclude_prefixes.iter().any(|prefix| {
-        if prefix.is_empty() {
-            return false;
-        }
-        let pref_lower = prefix.to_ascii_lowercase();
-        rel_lower == pref_lower || rel_lower.starts_with(&format!("{pref_lower}/"))
-    })
-}
-
 fn collect_oracle_files(
-    oracle_root: &Path,
+    oracle_root: &OraclePath,
     cancellation_scope: &CancellationScope,
 ) -> Result<(Vec<String>, Vec<String>)> {
+    let root_path = oracle_root.as_path();
     let mut files = Vec::new();
     let mut symlinks = Vec::new();
-    let mut stack = vec![oracle_root.to_path_buf()];
+    let mut stack = vec![root_path.to_path_buf()];
 
     while let Some(dir) = stack.pop() {
         cancellation_scope.bail_if_cancelled()?;
@@ -201,11 +166,11 @@ fn collect_oracle_files(
             cancellation_scope.bail_if_cancelled()?;
             let meta = fs::symlink_metadata(&path)
                 .with_context(|| format!("failed to inspect oracle path '{}'", path.display()))?;
-            let rel = path.strip_prefix(oracle_root).with_context(|| {
+            let rel = path.strip_prefix(root_path).with_context(|| {
                 format!(
                     "oracle path '{}' escaped oracle root '{}'",
                     path.display(),
-                    oracle_root.display()
+                    root_path.display()
                 )
             })?;
             let rel_str = normalize_relative_path(rel);
@@ -231,14 +196,18 @@ fn plan_single_entry(
     relative_path: String,
     cancellation_scope: &CancellationScope,
 ) -> Result<ReconcileEntry> {
-    let oracle = OraclePath::from_root_and_relative(ctx.oracle_root, &relative_path);
+    let oracle = ctx.oracle_root.join_relative(&relative_path);
     let oracle_size = oracle
         .metadata()
         .with_context(|| format!("failed to stat oracle file '{}'", oracle.as_path().display()))?
         .len();
     let oracle_meta = FileMetadataSnapshot::capture(oracle.as_path(), ctx.preservation.streams)?;
 
-    if is_excluded(&relative_path, ctx.exclude_prefixes) {
+    if ctx
+        .exclude_prefixes
+        .iter()
+        .any(|prefix| prefix.matches(&relative_path))
+    {
         ctx.summary.excluded_count = ctx.summary.excluded_count.saturating_add(1);
         return Ok(ReconcileEntry {
             id,
@@ -263,7 +232,7 @@ fn plan_single_entry(
         });
     }
 
-    let destination = DestinationPath::from_root_and_relative(ctx.destination_root, &relative_path);
+    let destination = ctx.destination_root.join_relative(&relative_path);
     match fs::symlink_metadata(destination.as_path()) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             ctx.summary.missing_count = ctx.summary.missing_count.saturating_add(1);

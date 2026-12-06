@@ -1,3 +1,5 @@
+use eyre::Context;
+use eyre::Result;
 use facet::Facet;
 use std::fs::File;
 use std::fs::{self};
@@ -9,22 +11,33 @@ use std::path::PathBuf;
 /// By design this type exposes only read-only operations so the compiler
 /// prevents passing an oracle path into any mutating destination or quarantine API.
 #[derive(Facet, Clone, Debug, PartialEq, Eq)]
+#[facet(transparent)]
 pub struct OraclePath(String);
 
 impl OraclePath {
     #[must_use]
-    pub fn from_root_and_relative(oracle_root: &Path, relative_path: &str) -> Self {
-        Self(
-            oracle_root
-                .join(relative_path)
-                .to_string_lossy()
-                .into_owned(),
-        )
+    pub fn new(path: impl Into<String>) -> Self {
+        Self(path.into())
     }
 
     #[must_use]
     pub fn from_path(path: &Path) -> Self {
         Self(path.to_string_lossy().into_owned())
+    }
+
+    #[must_use]
+    pub fn join_relative(&self, relative_path: &str) -> Self {
+        Self::from_path(&self.as_path().join(relative_path))
+    }
+
+    /// Canonicalize this oracle path on disk.
+    ///
+    /// # Errors
+    /// Returns an error if the path does not exist or cannot be canonicalized.
+    pub fn canonicalize(&self) -> Result<Self> {
+        let canonical = fs::canonicalize(self.as_path())
+            .with_context(|| format!("failed to canonicalize oracle path '{}'", self.0))?;
+        Ok(Self::from_path(&canonical))
     }
 
     #[must_use]
@@ -40,6 +53,11 @@ impl OraclePath {
     #[must_use]
     pub fn to_path_buf(&self) -> PathBuf {
         PathBuf::from(&self.0)
+    }
+
+    #[must_use]
+    pub fn is_dir(&self) -> bool {
+        self.as_path().is_dir()
     }
 
     /// Open the oracle file strictly read-only.

@@ -4,17 +4,13 @@ use std::path::PathBuf;
 
 /// Target path inside a quarantine tree where an overwritten destination file is preserved.
 #[derive(Facet, Clone, Debug, PartialEq, Eq)]
+#[facet(transparent)]
 pub struct QuarantinePath(String);
 
 impl QuarantinePath {
     #[must_use]
-    pub fn from_root_and_relative(quarantine_root: &Path, relative_path: &str) -> Self {
-        Self(
-            quarantine_root
-                .join(relative_path)
-                .to_string_lossy()
-                .into_owned(),
-        )
+    pub fn new(path: impl Into<String>) -> Self {
+        Self(path.into())
     }
 
     #[must_use]
@@ -23,8 +19,18 @@ impl QuarantinePath {
     }
 
     #[must_use]
+    pub fn join_relative(&self, relative_path: &str) -> Self {
+        Self::from_path(&self.as_path().join(relative_path))
+    }
+
+    #[must_use]
     pub fn as_path(&self) -> &Path {
         Path::new(&self.0)
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
     }
 
     #[must_use]

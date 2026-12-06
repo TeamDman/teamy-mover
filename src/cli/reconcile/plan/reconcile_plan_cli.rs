@@ -1,7 +1,11 @@
 use crate::cli::output::CliOutput;
+use crate::reconcile::DestinationPath;
+use crate::reconcile::ExcludePrefix;
+use crate::reconcile::OraclePath;
 use crate::reconcile::PreservationPolicy;
 use crate::reconcile::QuarantineConfig;
 use crate::reconcile::QuarantineMode;
+use crate::reconcile::QuarantinePath;
 use crate::reconcile::ReconcilePlanRequest;
 use crate::reconcile::WriteMode;
 use arbitrary::Arbitrary;
@@ -62,7 +66,7 @@ impl ReconcilePlanArgs {
     pub fn into_request(self) -> eyre::Result<ReconcilePlanRequest> {
         let quarantine = match (self.quarantine_root, self.quarantine_mode) {
             (Some(root), mode) => QuarantineConfig::Enabled {
-                root,
+                root: QuarantinePath::new(root),
                 mode: mode.unwrap_or_default(),
             },
             (None, Some(_)) => {
@@ -70,9 +74,14 @@ impl ReconcilePlanArgs {
             }
             (None, None) => QuarantineConfig::Disabled,
         };
+        let exclude_prefixes = self
+            .exclude
+            .iter()
+            .filter_map(|raw| ExcludePrefix::parse(raw))
+            .collect();
         Ok(ReconcilePlanRequest {
-            oracle_root: self.oracle_root,
-            destination_root: self.destination_root,
+            oracle_root: OraclePath::new(self.oracle_root),
+            destination_root: DestinationPath::new(self.destination_root),
             plan_file: self.plan_file,
             quarantine,
             write_mode: self.write_mode,
@@ -81,7 +90,7 @@ impl ReconcilePlanArgs {
                 attributes: !self.skip_attributes,
                 streams: !self.skip_streams,
             },
-            exclude_prefixes: self.exclude,
+            exclude_prefixes,
         })
     }
 

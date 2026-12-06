@@ -38,8 +38,8 @@ pub struct ReconcileApplyRequest {
 }
 
 struct ApplyContext<'a> {
-    oracle_root: &'a Path,
-    destination_root: &'a Path,
+    oracle_root: &'a OraclePath,
+    destination_root: &'a DestinationPath,
     quarantine: QuarantineConfig,
     write_mode: WriteMode,
     preservation: PreservationPolicy,
@@ -76,8 +76,8 @@ impl ReconcileApplyRequest {
             .quarantine
             .with_mode_override(self.quarantine_mode_override)?;
         let ctx = ApplyContext {
-            oracle_root: Path::new(&plan.oracle_root),
-            destination_root: Path::new(&plan.destination_root),
+            oracle_root: &plan.oracle_root,
+            destination_root: &plan.destination_root,
             quarantine,
             write_mode: self.write_mode_override.unwrap_or(plan.write_mode),
             preservation: plan.preservation,
@@ -190,9 +190,8 @@ fn apply_single_entry(
     entry: &ReconcileEntry,
     cancellation_scope: &CancellationScope,
 ) -> Result<(bool, WriteMetrics)> {
-    let oracle = OraclePath::from_root_and_relative(ctx.oracle_root, &entry.relative_path);
-    let destination =
-        DestinationPath::from_root_and_relative(ctx.destination_root, &entry.relative_path);
+    let oracle = ctx.oracle_root.join_relative(&entry.relative_path);
+    let destination = ctx.destination_root.join_relative(&entry.relative_path);
     let oracle_meta = FileMetadataSnapshot::capture(oracle.as_path(), ctx.preservation.streams)?;
 
     let mut did_quarantine = false;

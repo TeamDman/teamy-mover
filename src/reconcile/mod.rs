@@ -4,6 +4,7 @@
 //! preventing accidental modification or quarantine of oracle files at compile time.
 
 mod destination_path;
+mod exclude_prefix;
 mod file_byte_compare_request;
 mod file_metadata_snapshot;
 mod oracle_path;
@@ -26,6 +27,7 @@ mod reconcile_verify_request;
 mod write_mode;
 
 pub use destination_path::DestinationPath;
+pub use exclude_prefix::ExcludePrefix;
 pub use file_byte_compare_request::FileByteCompareRequest;
 pub use file_byte_compare_request::FileByteCompareResult;
 pub use file_metadata_snapshot::FileMetadataSnapshot;

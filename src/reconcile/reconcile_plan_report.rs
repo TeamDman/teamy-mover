@@ -1,3 +1,5 @@
+use super::destination_path::DestinationPath;
+use super::oracle_path::OraclePath;
 use super::preservation_policy::PreservationPolicy;
 use super::quarantine_config::QuarantineConfig;
 use super::reconcile_plan_summary::ReconcilePlanSummary;
@@ -8,8 +10,8 @@ use facet::Facet;
 #[derive(Facet, Debug)]
 pub struct ReconcilePlanReport {
     pub plan_file: String,
-    pub oracle_root: String,
-    pub destination_root: String,
+    pub oracle_root: OraclePath,
+    pub destination_root: DestinationPath,
     pub quarantine: QuarantineConfig,
     pub write_mode: WriteMode,
     pub preservation: PreservationPolicy,
