@@ -29,11 +29,11 @@ pub enum ReconcileCommand {
 impl ReconcileArgs {
     /// # Errors
     /// Returns an error if the selected reconcile subcommand fails.
-    pub fn invoke(self, cancellation_scope: &CancellationScope) -> eyre::Result<CliOutput> {
+    pub async fn invoke(self, cancellation_scope: &CancellationScope) -> eyre::Result<CliOutput> {
         match self.command {
-            ReconcileCommand::Plan(args) => args.invoke(cancellation_scope),
-            ReconcileCommand::Apply(args) => args.invoke(cancellation_scope),
-            ReconcileCommand::Verify(args) => args.invoke(cancellation_scope),
+            ReconcileCommand::Plan(args) => args.invoke(cancellation_scope).await,
+            ReconcileCommand::Apply(args) => args.invoke(cancellation_scope).await,
+            ReconcileCommand::Verify(args) => args.invoke(cancellation_scope).await,
         }
     }
 }

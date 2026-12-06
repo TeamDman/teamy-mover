@@ -106,7 +106,7 @@ impl Command {
         cancellation_scope.bail_if_cancelled()?;
         match self {
             Command::Plan(args) => args.invoke().await,
-            Command::Reconcile(args) => args.invoke(&cancellation_scope),
+            Command::Reconcile(args) => args.invoke(&cancellation_scope).await,
             Command::Transfer(args) => args.invoke().await,
         }
     }

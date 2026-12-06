@@ -15,6 +15,7 @@ use super::reconcile_plan_report::ReconcilePlanReport;
 use super::reconcile_plan_summary::ReconcilePlanSummary;
 use super::reconcile_plan_v1::RECONCILE_PLAN_V1;
 use super::reconcile_plan_v1::ReconcilePlanV1;
+use super::reconcile_progress_tracker::ReconcileProgressTracker;
 use super::reconcile_timestamp::ReconcileTimestamp;
 use super::relative_path::RelativePath;
 use super::write_mode::WriteMode;
@@ -24,7 +25,9 @@ use eyre::bail;
 use facet::Facet;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 use teamy_cancellation::CancellationScope;
+use tokio::task::JoinSet;
 
 /// Serializable domain request to build a read-only byte- and metadata-compared reconcile plan.
 #[derive(Facet, Clone, Debug, PartialEq, Eq)]
@@ -39,22 +42,29 @@ pub struct ReconcilePlanRequest {
     pub exclude_prefixes: Vec<ExcludePrefix>,
 }
 
-struct PlanWalkContext<'a> {
-    oracle_root: &'a OraclePath,
-    destination_root: &'a DestinationPath,
-    exclude_prefixes: &'a [ExcludePrefix],
+struct SharedPlanConfig {
+    oracle_root: OraclePath,
+    destination_root: DestinationPath,
+    exclude_prefixes: Vec<ExcludePrefix>,
     preservation: PreservationPolicy,
-    summary: ReconcilePlanSummary,
-    differing_preview: Vec<RelativePath>,
-    metadata_only_preview: Vec<RelativePath>,
+}
+
+fn default_worker_concurrency() -> usize {
+    std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(8)
+        .clamp(4, 32)
 }
 
 impl ReconcilePlanRequest {
-    /// Execute the read-only plan scan and atomically persist the versioned plan JSON.
+    /// Execute the read-only plan scan asynchronously with bounded parallelism and clean drain.
     ///
     /// # Errors
     /// Returns an error if roots are invalid, IO fails, or cancellation is requested.
-    pub fn execute(&self, cancellation_scope: &CancellationScope) -> Result<ReconcilePlanReport> {
+    pub async fn execute_async(
+        &self,
+        cancellation_scope: &CancellationScope,
+    ) -> Result<ReconcilePlanReport> {
         if !self.oracle_root.is_dir() {
             bail!(
                 "oracle_root '{}' does not exist or is not a directory",
@@ -74,37 +84,87 @@ impl ReconcilePlanRequest {
             bail!("oracle_root and destination_root must not be the same directory");
         }
 
-        let (oracle_files, skipped_symlinks) =
-            collect_oracle_files(&oracle_root, cancellation_scope)?;
+        let walk_oracle = oracle_root.clone();
+        let walk_scope = cancellation_scope.clone();
+        let (oracle_files, total_bytes, skipped_symlinks) =
+            tokio::task::spawn_blocking(move || collect_oracle_files(&walk_oracle, &walk_scope))
+                .await
+                .wrap_err("oracle directory walk task failed")??;
 
-        let mut ctx = PlanWalkContext {
-            oracle_root: &oracle_root,
-            destination_root: &destination_root,
-            exclude_prefixes: &self.exclude_prefixes,
+        let total_files = oracle_files.len() as u64;
+        let concurrency = default_worker_concurrency();
+        tracing::info!(
+            total_files,
+            total_bytes,
+            skipped_symlinks = skipped_symlinks.len(),
+            concurrency,
+            "Starting parallel reconcile plan scan"
+        );
+
+        let shared = Arc::new(SharedPlanConfig {
+            oracle_root: oracle_root.clone(),
+            destination_root: destination_root.clone(),
+            exclude_prefixes: self.exclude_prefixes.clone(),
             preservation: self.preservation,
-            summary: ReconcilePlanSummary {
-                total_oracle_files: oracle_files.len() as u64,
-                skipped_symlink_count: skipped_symlinks.len() as u64,
-                ..ReconcilePlanSummary::default()
-            },
-            differing_preview: Vec::new(),
-            metadata_only_preview: Vec::new(),
-        };
+        });
+
+        let mut join_set: JoinSet<Result<ReconcileEntry>> = JoinSet::new();
         let mut entries = Vec::with_capacity(oracle_files.len());
+        let mut progress = ReconcileProgressTracker::new("plan", total_files, total_bytes);
+        let mut first_error: Option<eyre::Report> = None;
+
         for (idx, relative_path) in oracle_files.into_iter().enumerate() {
-            cancellation_scope.bail_if_cancelled()?;
+            if cancellation_scope.is_cancelled() || first_error.is_some() {
+                break;
+            }
+            while join_set.len() >= concurrency {
+                if let Some(joined) = join_set.join_next().await {
+                    collect_plan_join_result(joined, &mut entries, &mut progress, &mut first_error);
+                    if first_error.is_some() {
+                        break;
+                    }
+                }
+            }
+            if cancellation_scope.is_cancelled() || first_error.is_some() {
+                break;
+            }
+
             let id = ReconcileEntryId::new((idx as u64).saturating_add(1));
-            entries.push(plan_single_entry(
-                &mut ctx,
-                id,
-                relative_path,
-                cancellation_scope,
-            )?);
+            let cfg = Arc::clone(&shared);
+            let scope = cancellation_scope.clone();
+            join_set
+                .spawn(async move { plan_single_entry_async(cfg, id, relative_path, scope).await });
         }
 
-        let summary = ctx.summary;
-        let differing_preview = ctx.differing_preview;
-        let metadata_only_preview = ctx.metadata_only_preview;
+        // Always drain all in-flight tasks cleanly before exiting or returning an error.
+        while let Some(joined) = join_set.join_next().await {
+            collect_plan_join_result(joined, &mut entries, &mut progress, &mut first_error);
+        }
+        progress.emit();
+
+        if let Some(err) = first_error {
+            return Err(err);
+        }
+        cancellation_scope.bail_if_cancelled()?;
+
+        entries.sort_by_key(|entry| entry.id);
+
+        let mut summary = ReconcilePlanSummary {
+            total_oracle_files: total_files,
+            skipped_symlink_count: skipped_symlinks.len() as u64,
+            ..ReconcilePlanSummary::default()
+        };
+        let mut differing_preview = Vec::new();
+        let mut metadata_only_preview = Vec::new();
+        for entry in &entries {
+            accumulate_entry_summary(
+                entry,
+                &mut summary,
+                &mut differing_preview,
+                &mut metadata_only_preview,
+            );
+        }
+
         let plan = ReconcilePlanV1 {
             version: RECONCILE_PLAN_V1,
             created_at: ReconcileTimestamp::now(),
@@ -133,14 +193,103 @@ impl ReconcilePlanRequest {
             skipped_symlinks,
         })
     }
+
+    /// Execute the plan scan synchronously (convenience wrapper for tests/sync callers).
+    ///
+    /// # Errors
+    /// Returns an error if roots are invalid, IO fails, or cancellation is requested.
+    pub fn execute(&self, cancellation_scope: &CancellationScope) -> Result<ReconcilePlanReport> {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            return tokio::task::block_in_place(|| {
+                handle.block_on(self.execute_async(cancellation_scope))
+            });
+        }
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .wrap_err("failed to build tokio runtime for reconcile plan")?;
+        runtime.block_on(self.execute_async(cancellation_scope))
+    }
+}
+
+fn collect_plan_join_result(
+    joined: std::result::Result<Result<ReconcileEntry>, tokio::task::JoinError>,
+    entries: &mut Vec<ReconcileEntry>,
+    progress: &mut ReconcileProgressTracker,
+    first_error: &mut Option<eyre::Report>,
+) {
+    match joined {
+        Ok(Ok(entry)) => {
+            progress.record(entry.oracle_size);
+            entries.push(entry);
+        }
+        Ok(Err(err)) => {
+            if first_error.is_none() {
+                *first_error = Some(err);
+            }
+        }
+        Err(join_err) => {
+            if first_error.is_none() {
+                *first_error = Some(eyre::eyre!("reconcile plan worker panicked: {join_err}"));
+            }
+        }
+    }
+}
+
+fn accumulate_entry_summary(
+    entry: &ReconcileEntry,
+    summary: &mut ReconcilePlanSummary,
+    differing_preview: &mut Vec<RelativePath>,
+    metadata_only_preview: &mut Vec<RelativePath>,
+) {
+    match entry.action {
+        ReconcileAction::SkipExcluded => {
+            summary.excluded_count = summary.excluded_count.saturating_add(1);
+        }
+        ReconcileAction::CreateMissing => {
+            summary.missing_count = summary.missing_count.saturating_add(1);
+            summary.total_bytes_to_copy = summary
+                .total_bytes_to_copy
+                .saturating_add(entry.oracle_size);
+        }
+        ReconcileAction::OverwriteDiffering => {
+            summary.differing_count = summary.differing_count.saturating_add(1);
+            summary.total_bytes_to_copy = summary
+                .total_bytes_to_copy
+                .saturating_add(entry.oracle_size);
+            if let Some(dest_size) = entry.destination_size {
+                summary.total_bytes_quarantine =
+                    summary.total_bytes_quarantine.saturating_add(dest_size);
+            }
+            if differing_preview.len() < 50 {
+                differing_preview.push(entry.relative_path.clone());
+            }
+        }
+        ReconcileAction::UpdateMetadataOnly => {
+            summary.metadata_only_count = summary.metadata_only_count.saturating_add(1);
+            summary.total_bytes_identical = summary
+                .total_bytes_identical
+                .saturating_add(entry.oracle_size);
+            if metadata_only_preview.len() < 50 {
+                metadata_only_preview.push(entry.relative_path.clone());
+            }
+        }
+        ReconcileAction::SkipIdentical => {
+            summary.identical_count = summary.identical_count.saturating_add(1);
+            summary.total_bytes_identical = summary
+                .total_bytes_identical
+                .saturating_add(entry.oracle_size);
+        }
+    }
 }
 
 fn collect_oracle_files(
     oracle_root: &OraclePath,
     cancellation_scope: &CancellationScope,
-) -> Result<(Vec<RelativePath>, Vec<RelativePath>)> {
+) -> Result<(Vec<RelativePath>, u64, Vec<RelativePath>)> {
     let root_path = oracle_root.as_path();
     let mut files = Vec::new();
+    let mut total_bytes: u64 = 0;
     let mut symlinks = Vec::new();
     let mut stack = vec![root_path.to_path_buf()];
 
@@ -175,6 +324,7 @@ fn collect_oracle_files(
             } else if file_type.is_dir() {
                 stack.push(path);
             } else if file_type.is_file() {
+                total_bytes = total_bytes.saturating_add(meta.len());
                 files.push(rel_path);
             }
         }
@@ -182,28 +332,72 @@ fn collect_oracle_files(
 
     files.sort();
     symlinks.sort();
-    Ok((files, symlinks))
+    Ok((files, total_bytes, symlinks))
 }
 
-fn plan_single_entry(
-    ctx: &mut PlanWalkContext<'_>,
+async fn plan_single_entry_async(
+    cfg: Arc<SharedPlanConfig>,
     id: ReconcileEntryId,
     relative_path: RelativePath,
-    cancellation_scope: &CancellationScope,
+    cancellation_scope: CancellationScope,
 ) -> Result<ReconcileEntry> {
-    let oracle = ctx.oracle_root.join_relative(&relative_path);
-    let oracle_size = oracle
-        .metadata()
-        .with_context(|| format!("failed to stat oracle file '{}'", oracle.as_path().display()))?
-        .len();
-    let oracle_meta = FileMetadataSnapshot::capture(&oracle, ctx.preservation.streams)?;
+    cancellation_scope.bail_if_cancelled()?;
+    let oracle = cfg.oracle_root.join_relative(&relative_path);
+    let destination = cfg.destination_root.join_relative(&relative_path);
+    let include_streams = cfg.preservation.streams;
 
-    if ctx
+    let oracle_clone = oracle.clone();
+    let dest_clone = destination.clone();
+    let is_excluded = cfg
         .exclude_prefixes
         .iter()
-        .any(|prefix| prefix.matches(&relative_path))
-    {
-        ctx.summary.excluded_count = ctx.summary.excluded_count.saturating_add(1);
+        .any(|prefix| prefix.matches(&relative_path));
+
+    let (oracle_size, oracle_meta, dest_probe) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let oracle_size = oracle_clone
+            .metadata()
+            .with_context(|| {
+                format!(
+                    "failed to stat oracle file '{}'",
+                    oracle_clone.as_path().display()
+                )
+            })?
+            .len();
+        let oracle_meta = FileMetadataSnapshot::capture(&oracle_clone, include_streams)?;
+        if is_excluded {
+            return Ok((oracle_size, oracle_meta, None));
+        }
+        match fs::symlink_metadata(dest_clone.as_path()) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                Ok((oracle_size, oracle_meta, None))
+            }
+            Err(err) => Err(err).with_context(|| {
+                format!(
+                    "failed to inspect destination '{}'",
+                    dest_clone.as_path().display()
+                )
+            }),
+            Ok(dest_fs_meta) => {
+                let dest_meta = FileMetadataSnapshot::capture(&dest_clone, include_streams)?;
+                let stream_diff = include_streams
+                    && named_streams_differ(
+                        &oracle_clone,
+                        &dest_clone,
+                        &oracle_meta.named_streams,
+                        &dest_meta.named_streams,
+                    )?;
+                Ok((
+                    oracle_size,
+                    oracle_meta,
+                    Some((dest_fs_meta.len(), dest_meta, stream_diff)),
+                ))
+            }
+        }
+    })
+    .await
+    .wrap_err("plan metadata worker failed")??;
+
+    if is_excluded {
         return Ok(ReconcileEntry {
             id,
             relative_path,
@@ -227,114 +421,69 @@ fn plan_single_entry(
         });
     }
 
-    let destination = ctx.destination_root.join_relative(&relative_path);
-    match fs::symlink_metadata(destination.as_path()) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            ctx.summary.missing_count = ctx.summary.missing_count.saturating_add(1);
-            ctx.summary.total_bytes_to_copy =
-                ctx.summary.total_bytes_to_copy.saturating_add(oracle_size);
-            Ok(ReconcileEntry {
-                id,
-                relative_path,
-                action: ReconcileAction::CreateMissing,
-                content_differs: true,
-                timestamps_differ: ctx.preservation.timestamps,
-                attributes_differ: ctx.preservation.attributes,
-                streams_differ: ctx.preservation.streams && !oracle_meta.named_streams.is_empty(),
-                oracle_size,
-                destination_size: None,
-                first_diff_offset: None,
-                equal_bytes: 0,
-                oracle_created_unix_nanos: oracle_meta.created_unix_nanos,
-                destination_created_unix_nanos: None,
-                oracle_modified_unix_nanos: oracle_meta.modified_unix_nanos,
-                destination_modified_unix_nanos: None,
-                oracle_attributes: oracle_meta.windows_attributes,
-                destination_attributes: None,
-                oracle_streams: oracle_meta.named_streams,
-                destination_streams: Vec::new(),
-            })
-        }
-        Err(err) => Err(err).with_context(|| {
-            format!(
-                "failed to inspect destination '{}'",
-                destination.as_path().display()
-            )
-        }),
-        Ok(dest_meta_fs) => {
-            let destination_size = dest_meta_fs.len();
-            let dest_meta =
-                FileMetadataSnapshot::capture(&destination, ctx.preservation.streams)?;
-            let ts_diff =
-                ctx.preservation.timestamps && oracle_meta.timestamps_differ_from(&dest_meta);
-            let attr_diff =
-                ctx.preservation.attributes && oracle_meta.attributes_differ_from(&dest_meta);
-            let stream_diff = ctx.preservation.streams
-                && named_streams_differ(
-                    &oracle,
-                    &destination,
-                    &oracle_meta.named_streams,
-                    &dest_meta.named_streams,
-                )?;
+    let Some((destination_size, dest_meta, stream_diff)) = dest_probe else {
+        return Ok(ReconcileEntry {
+            id,
+            relative_path,
+            action: ReconcileAction::CreateMissing,
+            content_differs: true,
+            timestamps_differ: cfg.preservation.timestamps,
+            attributes_differ: cfg.preservation.attributes,
+            streams_differ: cfg.preservation.streams && !oracle_meta.named_streams.is_empty(),
+            oracle_size,
+            destination_size: None,
+            first_diff_offset: None,
+            equal_bytes: 0,
+            oracle_created_unix_nanos: oracle_meta.created_unix_nanos,
+            destination_created_unix_nanos: None,
+            oracle_modified_unix_nanos: oracle_meta.modified_unix_nanos,
+            destination_modified_unix_nanos: None,
+            oracle_attributes: oracle_meta.windows_attributes,
+            destination_attributes: None,
+            oracle_streams: oracle_meta.named_streams,
+            destination_streams: Vec::new(),
+        });
+    };
 
-            let compare = FileByteCompareRequest::new(&oracle, &destination);
-            let (content_differs, first_diff_offset, equal_bytes) =
-                match compare.execute(cancellation_scope)? {
-                    FileByteCompareResult::Identical => (false, None, oracle_size),
-                    FileByteCompareResult::Differ {
-                        first_diff_offset,
-                        equal_bytes,
-                    } => (true, Some(first_diff_offset), equal_bytes),
-                };
-
-            let action = if content_differs {
-                ctx.summary.differing_count = ctx.summary.differing_count.saturating_add(1);
-                ctx.summary.total_bytes_to_copy =
-                    ctx.summary.total_bytes_to_copy.saturating_add(oracle_size);
-                ctx.summary.total_bytes_quarantine = ctx
-                    .summary
-                    .total_bytes_quarantine
-                    .saturating_add(destination_size);
-                if ctx.differing_preview.len() < 50 {
-                    ctx.differing_preview.push(relative_path.clone());
-                }
-                ReconcileAction::OverwriteDiffering
-            } else if ts_diff || attr_diff || stream_diff {
-                ctx.summary.metadata_only_count = ctx.summary.metadata_only_count.saturating_add(1);
-                ctx.summary.total_bytes_identical =
-                    ctx.summary.total_bytes_identical.saturating_add(oracle_size);
-                if ctx.metadata_only_preview.len() < 50 {
-                    ctx.metadata_only_preview.push(relative_path.clone());
-                }
-                ReconcileAction::UpdateMetadataOnly
-            } else {
-                ctx.summary.identical_count = ctx.summary.identical_count.saturating_add(1);
-                ctx.summary.total_bytes_identical =
-                    ctx.summary.total_bytes_identical.saturating_add(oracle_size);
-                ReconcileAction::SkipIdentical
-            };
-
-            Ok(ReconcileEntry {
-                id,
-                relative_path,
-                action,
-                content_differs,
-                timestamps_differ: ts_diff,
-                attributes_differ: attr_diff,
-                streams_differ: stream_diff,
-                oracle_size,
-                destination_size: Some(destination_size),
+    let ts_diff = cfg.preservation.timestamps && oracle_meta.timestamps_differ_from(&dest_meta);
+    let attr_diff = cfg.preservation.attributes && oracle_meta.attributes_differ_from(&dest_meta);
+    let compare = FileByteCompareRequest::new(&oracle, &destination);
+    let (content_differs, first_diff_offset, equal_bytes) =
+        match compare.execute_async(Some(&cancellation_scope)).await? {
+            FileByteCompareResult::Identical => (false, None, oracle_size),
+            FileByteCompareResult::Differ {
                 first_diff_offset,
                 equal_bytes,
-                oracle_created_unix_nanos: oracle_meta.created_unix_nanos,
-                destination_created_unix_nanos: dest_meta.created_unix_nanos,
-                oracle_modified_unix_nanos: oracle_meta.modified_unix_nanos,
-                destination_modified_unix_nanos: dest_meta.modified_unix_nanos,
-                oracle_attributes: oracle_meta.windows_attributes,
-                destination_attributes: dest_meta.windows_attributes,
-                oracle_streams: oracle_meta.named_streams,
-                destination_streams: dest_meta.named_streams,
-            })
-        }
-    }
+            } => (true, Some(first_diff_offset), equal_bytes),
+        };
+
+    let action = if content_differs {
+        ReconcileAction::OverwriteDiffering
+    } else if ts_diff || attr_diff || stream_diff {
+        ReconcileAction::UpdateMetadataOnly
+    } else {
+        ReconcileAction::SkipIdentical
+    };
+
+    Ok(ReconcileEntry {
+        id,
+        relative_path,
+        action,
+        content_differs,
+        timestamps_differ: ts_diff,
+        attributes_differ: attr_diff,
+        streams_differ: stream_diff,
+        oracle_size,
+        destination_size: Some(destination_size),
+        first_diff_offset,
+        equal_bytes,
+        oracle_created_unix_nanos: oracle_meta.created_unix_nanos,
+        destination_created_unix_nanos: dest_meta.created_unix_nanos,
+        oracle_modified_unix_nanos: oracle_meta.modified_unix_nanos,
+        destination_modified_unix_nanos: dest_meta.modified_unix_nanos,
+        oracle_attributes: oracle_meta.windows_attributes,
+        destination_attributes: dest_meta.windows_attributes,
+        oracle_streams: oracle_meta.named_streams,
+        destination_streams: dest_meta.named_streams,
+    })
 }

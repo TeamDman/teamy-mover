@@ -9,7 +9,8 @@ use teamy_cancellation::CancellationScope;
 use tokio::fs::File as AsyncFile;
 use tokio::io::AsyncReadExt;
 
-const COMPARE_CHUNK_BYTES: usize = 256 * 1024;
+const MIN_COMPARE_CHUNK_BYTES: usize = 4 * 1024;
+const MAX_COMPARE_CHUNK_BYTES: usize = 256 * 1024;
 
 /// Serializable strictly read-only request to compare two files byte-for-byte without hashing shortcuts.
 ///
@@ -63,8 +64,31 @@ impl FileByteCompareRequest {
             }
         )?;
 
-        let mut left_buf = vec![0_u8; COMPARE_CHUNK_BYTES];
-        let mut right_buf = vec![0_u8; COMPARE_CHUNK_BYTES];
+        let (left_meta, right_meta) = tokio::try_join!(
+            async {
+                left_file
+                    .metadata()
+                    .await
+                    .with_context(|| format!("failed to stat file '{}'", self.left.display()))
+            },
+            async {
+                right_file
+                    .metadata()
+                    .await
+                    .with_context(|| format!("failed to stat file '{}'", self.right.display()))
+            }
+        )?;
+
+        let max_len = left_meta.len().max(right_meta.len());
+        if max_len == 0 {
+            return Ok(FileByteCompareResult::Identical);
+        }
+        let chunk_size = usize::try_from(max_len)
+            .unwrap_or(MAX_COMPARE_CHUNK_BYTES)
+            .clamp(MIN_COMPARE_CHUNK_BYTES, MAX_COMPARE_CHUNK_BYTES);
+
+        let mut left_buf = vec![0_u8; chunk_size];
+        let mut right_buf = vec![0_u8; chunk_size];
         let mut offset: u64 = 0;
         let mut first_diff: Option<u64> = None;
         let mut equal_bytes: u64 = 0;

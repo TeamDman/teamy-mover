@@ -56,9 +56,9 @@ impl ReconcileApplyArgs {
 
     /// # Errors
     /// Returns an error if the plan or state file cannot be loaded/saved or `--fail-fast` triggers.
-    pub fn invoke(self, cancellation_scope: &CancellationScope) -> eyre::Result<CliOutput> {
+    pub async fn invoke(self, cancellation_scope: &CancellationScope) -> eyre::Result<CliOutput> {
         let request = self.into_request();
-        let report = request.execute(cancellation_scope)?;
+        let report = request.execute_async(cancellation_scope).await?;
         Ok(CliOutput::facet(report, None))
     }
 }

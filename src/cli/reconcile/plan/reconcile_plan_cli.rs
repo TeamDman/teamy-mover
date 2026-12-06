@@ -97,9 +97,9 @@ impl ReconcilePlanArgs {
 
     /// # Errors
     /// Returns an error if the oracle or destination cannot be scanned or the plan cannot be written.
-    pub fn invoke(self, cancellation_scope: &CancellationScope) -> eyre::Result<CliOutput> {
+    pub async fn invoke(self, cancellation_scope: &CancellationScope) -> eyre::Result<CliOutput> {
         let request = self.into_request()?;
-        let report = request.execute(cancellation_scope)?;
+        let report = request.execute_async(cancellation_scope).await?;
         Ok(CliOutput::facet(report, None))
     }
 }

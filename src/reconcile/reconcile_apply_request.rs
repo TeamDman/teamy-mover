@@ -16,15 +16,24 @@ use super::reconcile_entry::ReconcileEntry;
 use super::reconcile_entry_id::ReconcileEntryId;
 use super::reconcile_failure::ReconcileFailure;
 use super::reconcile_plan_v1::ReconcilePlanV1;
+use super::reconcile_progress_tracker::ReconcileProgressTracker;
 use super::relative_path::RelativePath;
 use super::state_file_path::StateFilePath;
 use super::write_mode::WriteMetrics;
 use super::write_mode::WriteMode;
+use eyre::Context;
 use eyre::Result;
 use eyre::bail;
 use facet::Facet;
 use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::Duration;
+use std::time::Instant;
 use teamy_cancellation::CancellationScope;
+use tokio::task::JoinSet;
+
+const CHECKPOINT_BATCH_SIZE: u64 = 256;
+const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Serializable domain request to apply a saved v1 reconcile plan with resumable checkpoints.
 #[derive(Facet, Clone, Debug, PartialEq, Eq)]
@@ -40,9 +49,9 @@ pub struct ReconcileApplyRequest {
     pub write_mode_override: Option<WriteMode>,
 }
 
-struct ApplyContext<'a> {
-    oracle_root: &'a OraclePath,
-    destination_root: &'a DestinationPath,
+struct ApplyContext {
+    oracle_root: OraclePath,
+    destination_root: DestinationPath,
     quarantine: QuarantineConfig,
     write_mode: WriteMode,
     preservation: PreservationPolicy,
@@ -62,12 +71,42 @@ struct ApplyCounters {
     cancelled: bool,
 }
 
+struct EntryApplyOutcome {
+    entry_id: ReconcileEntryId,
+    relative_path: RelativePath,
+    action: ReconcileAction,
+    oracle_size: u64,
+    result: Result<(bool, WriteMetrics)>,
+}
+
+struct ApplyOutcomeCollector<'a> {
+    state: &'a mut ReconcileApplyStateV1,
+    completed_set: &'a mut HashSet<ReconcileEntryId>,
+    counters: &'a mut ApplyCounters,
+    progress: &'a mut ReconcileProgressTracker,
+    dirty_since_checkpoint: &'a mut u64,
+    fail_fast: bool,
+    cancellation_scope: &'a CancellationScope,
+    fail_fast_error: &'a mut Option<eyre::Report>,
+}
+
+fn default_apply_concurrency() -> usize {
+    std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(8)
+        .clamp(4, 16)
+}
+
 impl ReconcileApplyRequest {
-    /// Execute the apply request, persisting checkpoint state after each entry.
+    /// Execute the apply request asynchronously with bounded parallelism, clean drain on
+    /// cancellation/error, and batched atomic checkpoint flushing.
     ///
     /// # Errors
     /// Returns an error if plan/state persistence fails, overrides are invalid, or `--fail-fast` triggers.
-    pub fn execute(&self, cancellation_scope: &CancellationScope) -> Result<ReconcileApplyReport> {
+    pub async fn execute_async(
+        &self,
+        cancellation_scope: &CancellationScope,
+    ) -> Result<ReconcileApplyReport> {
         let plan = ReconcilePlanV1::load(&self.plan_file)?;
         let mut state = ReconcileApplyStateV1::load_or_init(&self.state_file, &self.plan_file)?;
         let mut completed_set: HashSet<ReconcileEntryId> =
@@ -77,64 +116,119 @@ impl ReconcileApplyRequest {
         let quarantine = plan
             .quarantine
             .with_mode_override(self.quarantine_mode_override)?;
-        let ctx = ApplyContext {
-            oracle_root: &plan.oracle_root,
-            destination_root: &plan.destination_root,
+        let ctx = Arc::new(ApplyContext {
+            oracle_root: plan.oracle_root,
+            destination_root: plan.destination_root,
             quarantine,
             write_mode: self.write_mode_override.unwrap_or(plan.write_mode),
             preservation: plan.preservation,
-        };
+        });
         let mut counters = ApplyCounters::default();
+        let concurrency = default_apply_concurrency();
 
-        for entry in &plan.entries {
+        let pending_entries: Vec<ReconcileEntry> = plan
+            .entries
+            .into_iter()
+            .filter(|entry| !should_skip_entry(entry, self.only_missing, &completed_set, &mut counters))
+            .collect();
+        let pending_files = pending_entries.len() as u64;
+        let pending_bytes: u64 = pending_entries.iter().map(|entry| entry.oracle_size).sum();
+        let mut progress = ReconcileProgressTracker::new("apply", pending_files, pending_bytes);
+
+        let mut join_set: JoinSet<EntryApplyOutcome> = JoinSet::new();
+        let mut dirty_since_checkpoint: u64 = 0;
+        let mut last_checkpoint = Instant::now();
+        let mut fail_fast_error: Option<eyre::Report> = None;
+
+        for entry in pending_entries {
             if cancellation_scope.is_cancelled() {
                 counters.cancelled = true;
                 break;
             }
-            if should_skip_entry(entry, self.only_missing, &completed_set, &mut counters) {
-                continue;
+            if fail_fast_error.is_some() {
+                break;
             }
 
-            match apply_single_entry(&ctx, entry, cancellation_scope) {
-                Ok((did_quarantine, write_metrics)) => {
-                    if did_quarantine {
-                        counters.quarantined_this_run =
-                            counters.quarantined_this_run.saturating_add(1);
-                    }
-                    if entry.action == ReconcileAction::UpdateMetadataOnly {
-                        counters.metadata_only_applied =
-                            counters.metadata_only_applied.saturating_add(1);
-                    }
-                    counters.bytes_written_this_run = counters
-                        .bytes_written_this_run
-                        .saturating_add(write_metrics.bytes_written);
-                    counters.bytes_skipped_equal_in_place = counters
-                        .bytes_skipped_equal_in_place
-                        .saturating_add(write_metrics.bytes_skipped_equal);
-                    counters.applied_this_run = counters.applied_this_run.saturating_add(1);
-                    completed_set.insert(entry.id);
-                    state.completed_ids.push(entry.id);
-                    state.save_atomic(&self.state_file)?;
-                }
-                Err(err) => {
-                    if cancellation_scope.is_cancelled() {
-                        counters.cancelled = true;
+            while join_set.len() >= concurrency {
+                if let Some(joined) = join_set.join_next().await {
+                    let mut collector = ApplyOutcomeCollector {
+                        state: &mut state,
+                        completed_set: &mut completed_set,
+                        counters: &mut counters,
+                        progress: &mut progress,
+                        dirty_since_checkpoint: &mut dirty_since_checkpoint,
+                        fail_fast: self.fail_fast,
+                        cancellation_scope,
+                        fail_fast_error: &mut fail_fast_error,
+                    };
+                    handle_apply_outcome(joined, &mut collector);
+                    maybe_flush_checkpoint(
+                        &mut state,
+                        &self.state_file,
+                        &mut dirty_since_checkpoint,
+                        &mut last_checkpoint,
+                    )?;
+                    if fail_fast_error.is_some() || counters.cancelled {
                         break;
                     }
-                    state.failed.push(ReconcileFailure {
-                        entry_id: entry.id,
-                        relative_path: entry.relative_path.clone(),
-                        error: format!("{err:#}"),
-                    });
-                    state.save_atomic(&self.state_file)?;
-                    if self.fail_fast {
-                        return Err(err);
-                    }
                 }
             }
+
+            if cancellation_scope.is_cancelled() {
+                counters.cancelled = true;
+                break;
+            }
+            if fail_fast_error.is_some() {
+                break;
+            }
+
+            let worker_ctx = Arc::clone(&ctx);
+            let worker_scope = cancellation_scope.clone();
+            join_set.spawn(async move {
+                let entry_id = entry.id;
+                let relative_path = entry.relative_path.clone();
+                let action = entry.action;
+                let oracle_size = entry.oracle_size;
+                let result = tokio::task::spawn_blocking(move || {
+                    apply_single_entry(&worker_ctx, &entry, &worker_scope)
+                })
+                .await
+                .unwrap_or_else(|join_err| {
+                    Err(eyre::eyre!("apply worker panicked: {join_err}"))
+                });
+                EntryApplyOutcome {
+                    entry_id,
+                    relative_path,
+                    action,
+                    oracle_size,
+                    result,
+                }
+            });
         }
 
+        // Always drain all in-flight tasks and flush checkpoint state before returning.
+        while let Some(joined) = join_set.join_next().await {
+            let mut collector = ApplyOutcomeCollector {
+                state: &mut state,
+                completed_set: &mut completed_set,
+                counters: &mut counters,
+                progress: &mut progress,
+                dirty_since_checkpoint: &mut dirty_since_checkpoint,
+                fail_fast: self.fail_fast,
+                cancellation_scope,
+                fail_fast_error: &mut fail_fast_error,
+            };
+            handle_apply_outcome(joined, &mut collector);
+        }
+        progress.emit();
+
+        state.completed_ids.sort();
+        state.failed.sort_by_key(|failure| failure.entry_id);
         state.save_atomic(&self.state_file)?;
+
+        if let Some(err) = fail_fast_error {
+            return Err(err);
+        }
 
         Ok(ReconcileApplyReport {
             plan_file: self.plan_file.clone(),
@@ -153,6 +247,99 @@ impl ReconcileApplyRequest {
             failed: state.failed,
         })
     }
+
+    /// Execute the apply request synchronously (convenience wrapper for tests/sync callers).
+    ///
+    /// # Errors
+    /// Returns an error if plan/state persistence fails, overrides are invalid, or `--fail-fast` triggers.
+    pub fn execute(&self, cancellation_scope: &CancellationScope) -> Result<ReconcileApplyReport> {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            return tokio::task::block_in_place(|| {
+                handle.block_on(self.execute_async(cancellation_scope))
+            });
+        }
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .wrap_err("failed to build tokio runtime for reconcile apply")?;
+        runtime.block_on(self.execute_async(cancellation_scope))
+    }
+}
+
+fn handle_apply_outcome(
+    joined: std::result::Result<EntryApplyOutcome, tokio::task::JoinError>,
+    collector: &mut ApplyOutcomeCollector<'_>,
+) {
+    let outcome = match joined {
+        Ok(outcome) => outcome,
+        Err(join_err) => {
+            if collector.fail_fast && collector.fail_fast_error.is_none() {
+                *collector.fail_fast_error =
+                    Some(eyre::eyre!("apply task join error: {join_err}"));
+            }
+            return;
+        }
+    };
+
+    collector.progress.record(outcome.oracle_size);
+
+    match outcome.result {
+        Ok((did_quarantine, write_metrics)) => {
+            if did_quarantine {
+                collector.counters.quarantined_this_run =
+                    collector.counters.quarantined_this_run.saturating_add(1);
+            }
+            if outcome.action == ReconcileAction::UpdateMetadataOnly {
+                collector.counters.metadata_only_applied =
+                    collector.counters.metadata_only_applied.saturating_add(1);
+            }
+            collector.counters.bytes_written_this_run = collector
+                .counters
+                .bytes_written_this_run
+                .saturating_add(write_metrics.bytes_written);
+            collector.counters.bytes_skipped_equal_in_place = collector
+                .counters
+                .bytes_skipped_equal_in_place
+                .saturating_add(write_metrics.bytes_skipped_equal);
+            collector.counters.applied_this_run =
+                collector.counters.applied_this_run.saturating_add(1);
+            if collector.completed_set.insert(outcome.entry_id) {
+                collector.state.completed_ids.push(outcome.entry_id);
+            }
+            *collector.dirty_since_checkpoint = collector.dirty_since_checkpoint.saturating_add(1);
+        }
+        Err(err) => {
+            if collector.cancellation_scope.is_cancelled() {
+                collector.counters.cancelled = true;
+                return;
+            }
+            collector.state.failed.push(ReconcileFailure {
+                entry_id: outcome.entry_id,
+                relative_path: outcome.relative_path,
+                error: format!("{err:#}"),
+            });
+            *collector.dirty_since_checkpoint = collector.dirty_since_checkpoint.saturating_add(1);
+            if collector.fail_fast && collector.fail_fast_error.is_none() {
+                *collector.fail_fast_error = Some(err);
+            }
+        }
+    }
+}
+
+fn maybe_flush_checkpoint(
+    state: &mut ReconcileApplyStateV1,
+    state_file: &StateFilePath,
+    dirty_since_checkpoint: &mut u64,
+    last_checkpoint: &mut Instant,
+) -> Result<()> {
+    if *dirty_since_checkpoint >= CHECKPOINT_BATCH_SIZE
+        || (*dirty_since_checkpoint > 0 && last_checkpoint.elapsed() >= CHECKPOINT_INTERVAL)
+    {
+        state.save_atomic(state_file)?;
+        *dirty_since_checkpoint = 0;
+        *last_checkpoint = Instant::now();
+    }
+    Ok(())
 }
 
 fn should_skip_entry(
@@ -188,7 +375,7 @@ fn should_skip_entry(
 }
 
 fn apply_single_entry(
-    ctx: &ApplyContext<'_>,
+    ctx: &ApplyContext,
     entry: &ReconcileEntry,
     cancellation_scope: &CancellationScope,
 ) -> Result<(bool, WriteMetrics)> {
