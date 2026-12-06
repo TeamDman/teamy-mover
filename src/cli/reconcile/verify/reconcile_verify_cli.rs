@@ -1,9 +1,8 @@
 use crate::cli::output::CliOutput;
-use crate::reconcile;
+use crate::reconcile::ReconcileVerifyRequest;
 use arbitrary::Arbitrary;
 use facet::Facet;
 use figue as args;
-use std::path::PathBuf;
 use teamy_cancellation::CancellationScope;
 
 #[derive(Facet, Arbitrary, Debug, PartialEq)]
@@ -15,10 +14,18 @@ pub struct ReconcileVerifyArgs {
 }
 
 impl ReconcileVerifyArgs {
+    #[must_use]
+    pub fn into_request(self) -> ReconcileVerifyRequest {
+        ReconcileVerifyRequest {
+            plan_file: self.plan_file,
+        }
+    }
+
     /// # Errors
     /// Returns an error if the plan cannot be loaded or cancellation is requested.
     pub fn invoke(self, cancellation_scope: &CancellationScope) -> eyre::Result<CliOutput> {
-        let report = reconcile::verify_plan(&PathBuf::from(self.plan_file), cancellation_scope)?;
+        let request = self.into_request();
+        let report = request.execute(cancellation_scope)?;
         Ok(CliOutput::facet(report, None))
     }
 }

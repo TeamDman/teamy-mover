@@ -1,14 +1,13 @@
 use crate::cli::output::CliOutput;
+use crate::reconcile::PreservationPolicy;
 use crate::reconcile::QuarantineConfig;
 use crate::reconcile::QuarantineMode;
-use crate::reconcile::ReconcilePlanOptions;
+use crate::reconcile::ReconcilePlanRequest;
 use crate::reconcile::WriteMode;
-use crate::reconcile::{self};
 use arbitrary::Arbitrary;
 use eyre::bail;
 use facet::Facet;
 use figue as args;
-use std::path::PathBuf;
 use teamy_cancellation::CancellationScope;
 
 #[derive(Facet, Arbitrary, Debug, PartialEq)]
@@ -56,9 +55,11 @@ pub struct ReconcilePlanArgs {
 }
 
 impl ReconcilePlanArgs {
+    /// Convert CLI arguments into a validated serializable domain request.
+    ///
     /// # Errors
-    /// Returns an error if the oracle or destination cannot be scanned or the plan cannot be written.
-    pub fn invoke(self, cancellation_scope: &CancellationScope) -> eyre::Result<CliOutput> {
+    /// Returns an error if `--quarantine-mode` is provided without `--quarantine-root`.
+    pub fn into_request(self) -> eyre::Result<ReconcilePlanRequest> {
         let quarantine = match (self.quarantine_root, self.quarantine_mode) {
             (Some(root), mode) => QuarantineConfig::Enabled {
                 root,
@@ -69,18 +70,26 @@ impl ReconcilePlanArgs {
             }
             (None, None) => QuarantineConfig::Disabled,
         };
-        let options = ReconcilePlanOptions {
-            oracle_root: PathBuf::from(self.oracle_root),
-            destination_root: PathBuf::from(self.destination_root),
-            plan_file: PathBuf::from(self.plan_file),
+        Ok(ReconcilePlanRequest {
+            oracle_root: self.oracle_root,
+            destination_root: self.destination_root,
+            plan_file: self.plan_file,
             quarantine,
             write_mode: self.write_mode,
-            preserve_timestamps: !self.skip_timestamps,
-            preserve_attributes: !self.skip_attributes,
-            preserve_streams: !self.skip_streams,
+            preservation: PreservationPolicy {
+                timestamps: !self.skip_timestamps,
+                attributes: !self.skip_attributes,
+                streams: !self.skip_streams,
+            },
             exclude_prefixes: self.exclude,
-        };
-        let report = reconcile::build_plan(&options, cancellation_scope)?;
+        })
+    }
+
+    /// # Errors
+    /// Returns an error if the oracle or destination cannot be scanned or the plan cannot be written.
+    pub fn invoke(self, cancellation_scope: &CancellationScope) -> eyre::Result<CliOutput> {
+        let request = self.into_request()?;
+        let report = request.execute(cancellation_scope)?;
         Ok(CliOutput::facet(report, None))
     }
 }

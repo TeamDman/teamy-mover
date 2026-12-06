@@ -1,12 +1,13 @@
 use std::fs;
 use teamy_cancellation::CancellationToken;
+use teamy_mover::reconcile::PreservationPolicy;
 use teamy_mover::reconcile::QuarantineConfig;
 use teamy_mover::reconcile::QuarantineMode;
-use teamy_mover::reconcile::ReconcileApplyOptions;
+use teamy_mover::reconcile::ReconcileApplyRequest;
 use teamy_mover::reconcile::ReconcileFailure;
-use teamy_mover::reconcile::ReconcilePlanOptions;
+use teamy_mover::reconcile::ReconcilePlanRequest;
+use teamy_mover::reconcile::ReconcileVerifyRequest;
 use teamy_mover::reconcile::WriteMode;
-use teamy_mover::reconcile::{self};
 use tempfile::TempDir;
 
 #[test]
@@ -46,23 +47,23 @@ fn reconcile_plan_apply_quarantine_and_verify_end_to_end() {
     let token = CancellationToken::new();
     token
         .with_scope(|scope| -> eyre::Result<()> {
-            let plan_report = reconcile::build_plan(
-                &ReconcilePlanOptions {
-                    oracle_root: oracle.clone(),
-                    destination_root: dest.clone(),
-                    plan_file: plan_file.clone(),
-                    quarantine: QuarantineConfig::Enabled {
-                        root: quarantine.to_string_lossy().into_owned(),
-                        mode: QuarantineMode::Copy,
-                    },
-                    write_mode: WriteMode::TempRename,
-                    preserve_timestamps: false,
-                    preserve_attributes: false,
-                    preserve_streams: false,
-                    exclude_prefixes: vec![".gemini/protected".to_string()],
+            let plan_report = ReconcilePlanRequest {
+                oracle_root: oracle.to_string_lossy().into_owned(),
+                destination_root: dest.to_string_lossy().into_owned(),
+                plan_file: plan_file.to_string_lossy().into_owned(),
+                quarantine: QuarantineConfig::Enabled {
+                    root: quarantine.to_string_lossy().into_owned(),
+                    mode: QuarantineMode::Copy,
                 },
-                &scope,
-            )?;
+                write_mode: WriteMode::TempRename,
+                preservation: PreservationPolicy {
+                    timestamps: false,
+                    attributes: false,
+                    streams: false,
+                },
+                exclude_prefixes: vec![".gemini/protected".to_string()],
+            }
+            .execute(&scope)?;
 
             assert_eq!(plan_report.summary.total_oracle_files, 4);
             assert_eq!(plan_report.summary.missing_count, 1);
@@ -70,31 +71,27 @@ fn reconcile_plan_apply_quarantine_and_verify_end_to_end() {
             assert_eq!(plan_report.summary.differing_count, 1);
             assert_eq!(plan_report.summary.excluded_count, 1);
 
-            let first_apply = reconcile::apply_plan(
-                &ReconcileApplyOptions {
-                    plan_file: plan_file.clone(),
-                    state_file: state_file.clone(),
-                    only_missing: true,
-                    fail_fast: true,
-                    quarantine_mode_override: None,
-                    write_mode_override: None,
-                },
-                &scope,
-            )?;
+            let first_apply = ReconcileApplyRequest {
+                plan_file: plan_file.to_string_lossy().into_owned(),
+                state_file: state_file.to_string_lossy().into_owned(),
+                only_missing: true,
+                fail_fast: true,
+                quarantine_mode_override: None,
+                write_mode_override: None,
+            }
+            .execute(&scope)?;
             assert_eq!(first_apply.applied_this_run, 1);
             assert_eq!(first_apply.skipped_overwrites, 1);
 
-            let second_apply = reconcile::apply_plan(
-                &ReconcileApplyOptions {
-                    plan_file: plan_file.clone(),
-                    state_file: state_file.clone(),
-                    only_missing: false,
-                    fail_fast: true,
-                    quarantine_mode_override: None,
-                    write_mode_override: None,
-                },
-                &scope,
-            )?;
+            let second_apply = ReconcileApplyRequest {
+                plan_file: plan_file.to_string_lossy().into_owned(),
+                state_file: state_file.to_string_lossy().into_owned(),
+                only_missing: false,
+                fail_fast: true,
+                quarantine_mode_override: None,
+                write_mode_override: None,
+            }
+            .execute(&scope)?;
             assert_eq!(second_apply.resumed_already_completed, 1);
             assert_eq!(second_apply.applied_this_run, 1);
             assert_eq!(second_apply.quarantined_this_run, 1);
@@ -112,7 +109,10 @@ fn reconcile_plan_apply_quarantine_and_verify_end_to_end() {
                 b"newer-9pm"
             );
 
-            let verify = reconcile::verify_plan(&plan_file, &scope)?;
+            let verify = ReconcileVerifyRequest {
+                plan_file: plan_file.to_string_lossy().into_owned(),
+            }
+            .execute(&scope)?;
             assert!(verify.all_verified);
             assert_eq!(verify.verified_identical, 3);
             assert_eq!(verify.skipped_excluded, 1);
@@ -147,42 +147,39 @@ fn reconcile_in_place_patch_skips_equal_chunks() {
     let token = CancellationToken::new();
     token
         .with_scope(|scope| -> eyre::Result<()> {
-            reconcile::build_plan(
-                &ReconcilePlanOptions {
-                    oracle_root: oracle.clone(),
-                    destination_root: dest.clone(),
-                    plan_file: plan_file.clone(),
-                    quarantine: QuarantineConfig::Enabled {
-                        root: quarantine.to_string_lossy().into_owned(),
-                        mode: QuarantineMode::Copy,
-                    },
-                    write_mode: WriteMode::InPlacePatch,
-                    preserve_timestamps: true,
-                    preserve_attributes: true,
-                    preserve_streams: true,
-                    exclude_prefixes: Vec::new(),
+            ReconcilePlanRequest {
+                oracle_root: oracle.to_string_lossy().into_owned(),
+                destination_root: dest.to_string_lossy().into_owned(),
+                plan_file: plan_file.to_string_lossy().into_owned(),
+                quarantine: QuarantineConfig::Enabled {
+                    root: quarantine.to_string_lossy().into_owned(),
+                    mode: QuarantineMode::Copy,
                 },
-                &scope,
-            )?;
+                write_mode: WriteMode::InPlacePatch,
+                preservation: PreservationPolicy::default(),
+                exclude_prefixes: Vec::new(),
+            }
+            .execute(&scope)?;
 
-            let apply = reconcile::apply_plan(
-                &ReconcileApplyOptions {
-                    plan_file: plan_file.clone(),
-                    state_file: state_file.clone(),
-                    only_missing: false,
-                    fail_fast: true,
-                    quarantine_mode_override: None,
-                    write_mode_override: None,
-                },
-                &scope,
-            )?;
+            let apply = ReconcileApplyRequest {
+                plan_file: plan_file.to_string_lossy().into_owned(),
+                state_file: state_file.to_string_lossy().into_owned(),
+                only_missing: false,
+                fail_fast: true,
+                quarantine_mode_override: None,
+                write_mode_override: None,
+            }
+            .execute(&scope)?;
 
             assert_eq!(apply.applied_this_run, 1);
             assert_eq!(apply.bytes_skipped_equal_in_place, 1024 * 1024);
             assert_eq!(apply.bytes_written_this_run, 1024 * 1024);
             assert_eq!(fs::read(quarantine.join("big.bin"))?, dest_bytes);
 
-            let verify = reconcile::verify_plan(&plan_file, &scope)?;
+            let verify = ReconcileVerifyRequest {
+                plan_file: plan_file.to_string_lossy().into_owned(),
+            }
+            .execute(&scope)?;
             assert!(verify.all_verified);
             Ok(())
         })
@@ -212,7 +209,6 @@ fn reconcile_replicates_timestamps_attributes_and_alternate_data_streams() {
     fs::write(&oracle_file, b"same body bytes").unwrap();
     fs::write(&dest_file, b"same body bytes").unwrap();
 
-    // Give oracle a distinct Zone.Identifier ADS and historical created/modified timestamps
     fs::write(
         format!("{}:Zone.Identifier", oracle_file.display()),
         b"[ZoneTransfer]\r\nZoneId=3\r\n",
@@ -234,35 +230,29 @@ fn reconcile_replicates_timestamps_attributes_and_alternate_data_streams() {
     let token = CancellationToken::new();
     token
         .with_scope(|scope| -> eyre::Result<()> {
-            let plan = reconcile::build_plan(
-                &ReconcilePlanOptions {
-                    oracle_root: oracle.clone(),
-                    destination_root: dest.clone(),
-                    plan_file: plan_file.clone(),
-                    quarantine: QuarantineConfig::Disabled,
-                    write_mode: WriteMode::TempRename,
-                    preserve_timestamps: true,
-                    preserve_attributes: true,
-                    preserve_streams: true,
-                    exclude_prefixes: Vec::new(),
-                },
-                &scope,
-            )?;
+            let plan = ReconcilePlanRequest {
+                oracle_root: oracle.to_string_lossy().into_owned(),
+                destination_root: dest.to_string_lossy().into_owned(),
+                plan_file: plan_file.to_string_lossy().into_owned(),
+                quarantine: QuarantineConfig::Disabled,
+                write_mode: WriteMode::TempRename,
+                preservation: PreservationPolicy::default(),
+                exclude_prefixes: Vec::new(),
+            }
+            .execute(&scope)?;
 
             assert_eq!(plan.summary.metadata_only_count, 1);
             assert_eq!(plan.summary.differing_count, 0);
 
-            let apply = reconcile::apply_plan(
-                &ReconcileApplyOptions {
-                    plan_file: plan_file.clone(),
-                    state_file: state_file.clone(),
-                    only_missing: false,
-                    fail_fast: true,
-                    quarantine_mode_override: None,
-                    write_mode_override: None,
-                },
-                &scope,
-            )?;
+            let apply = ReconcileApplyRequest {
+                plan_file: plan_file.to_string_lossy().into_owned(),
+                state_file: state_file.to_string_lossy().into_owned(),
+                only_missing: false,
+                fail_fast: true,
+                quarantine_mode_override: None,
+                write_mode_override: None,
+            }
+            .execute(&scope)?;
             assert_eq!(apply.applied_this_run, 1);
             assert_eq!(apply.metadata_only_applied, 1);
             assert_eq!(apply.bytes_written_this_run, 0);
@@ -271,11 +261,12 @@ fn reconcile_replicates_timestamps_attributes_and_alternate_data_streams() {
                 fs::read(format!("{}:Zone.Identifier", dest_file.display()))?,
                 b"[ZoneTransfer]\r\nZoneId=3\r\n"
             );
-            assert!(
-                !std::path::Path::new(&format!("{}:StaleStream", dest_file.display())).exists()
-            );
+            assert!(!std::path::Path::new(&format!("{}:StaleStream", dest_file.display())).exists());
 
-            let verify = reconcile::verify_plan(&plan_file, &scope)?;
+            let verify = ReconcileVerifyRequest {
+                plan_file: plan_file.to_string_lossy().into_owned(),
+            }
+            .execute(&scope)?;
             assert!(verify.all_verified);
             assert_eq!(verify.verified_identical, 1);
             Ok(())

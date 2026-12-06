@@ -1,12 +1,10 @@
 use crate::cli::output::CliOutput;
 use crate::reconcile::QuarantineMode;
-use crate::reconcile::ReconcileApplyOptions;
+use crate::reconcile::ReconcileApplyRequest;
 use crate::reconcile::WriteMode;
-use crate::reconcile::{self};
 use arbitrary::Arbitrary;
 use facet::Facet;
 use figue as args;
-use std::path::PathBuf;
 use teamy_cancellation::CancellationScope;
 
 #[derive(Facet, Arbitrary, Debug, PartialEq)]
@@ -38,22 +36,26 @@ pub struct ReconcileApplyArgs {
 }
 
 impl ReconcileApplyArgs {
-    /// # Errors
-    /// Returns an error if the plan or state file cannot be loaded/saved or `--fail-fast` triggers.
-    pub fn invoke(self, cancellation_scope: &CancellationScope) -> eyre::Result<CliOutput> {
-        let state_file = self.state_file.map_or_else(
-            || PathBuf::from(format!("{}.state.json", self.plan_file)),
-            PathBuf::from,
-        );
-        let options = ReconcileApplyOptions {
-            plan_file: PathBuf::from(self.plan_file),
+    #[must_use]
+    pub fn into_request(self) -> ReconcileApplyRequest {
+        let state_file = self
+            .state_file
+            .unwrap_or_else(|| format!("{}.state.json", self.plan_file));
+        ReconcileApplyRequest {
+            plan_file: self.plan_file,
             state_file,
             only_missing: self.only_missing,
             fail_fast: self.fail_fast,
             quarantine_mode_override: self.quarantine_mode,
             write_mode_override: self.write_mode,
-        };
-        let report = reconcile::apply_plan(&options, cancellation_scope)?;
+        }
+    }
+
+    /// # Errors
+    /// Returns an error if the plan or state file cannot be loaded/saved or `--fail-fast` triggers.
+    pub fn invoke(self, cancellation_scope: &CancellationScope) -> eyre::Result<CliOutput> {
+        let request = self.into_request();
+        let report = request.execute(cancellation_scope)?;
         Ok(CliOutput::facet(report, None))
     }
 }

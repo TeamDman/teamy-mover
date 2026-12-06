@@ -1,25 +1,29 @@
 //! File timestamps, Windows attributes, and NTFS Alternate Data Streams (ADS)
-//! inspection, comparison, and replication helpers for `reconcile`.
+//! inspection, comparison, and replication attached to `FileMetadataSnapshot`.
 
+use super::destination_path::DestinationPath;
+use super::oracle_path::OraclePath;
 use eyre::Context;
 use eyre::Result;
+use facet::Facet;
 use std::fs::File;
 use std::fs::FileTimes;
 use std::fs::OpenOptions;
 use std::fs::{self};
 use std::io::Read;
 use std::io::Write;
+use std::path::Path;
+use std::path::PathBuf;
+use std::time::Duration;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
+
 #[cfg(windows)]
 use std::os::windows::fs::FileTimesExt;
 #[cfg(windows)]
 use std::os::windows::fs::MetadataExt;
 #[cfg(windows)]
 use std::os::windows::io::AsRawHandle;
-use std::path::Path;
-use std::path::PathBuf;
-use std::time::Duration;
-use std::time::SystemTime;
-use std::time::UNIX_EPOCH;
 
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 #[cfg(windows)]
@@ -30,12 +34,121 @@ const PRESERVED_WINDOWS_ATTR_MASK: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004
 #[cfg(windows)]
 const FILE_ATTRIBUTE_READONLY_BIT: u32 = 0x0000_0001;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Facet, Clone, Debug, Default, PartialEq, Eq)]
+#[facet(deny_unknown_fields)]
 pub struct FileMetadataSnapshot {
+    #[facet(default)]
     pub created_unix_nanos: Option<i64>,
+    #[facet(default)]
     pub modified_unix_nanos: Option<i64>,
+    #[facet(default)]
     pub windows_attributes: Option<u32>,
+    #[facet(default)]
     pub named_streams: Vec<String>,
+}
+
+impl FileMetadataSnapshot {
+    /// Capture timestamps, preserved Windows attributes, and optionally named ADS for `path`.
+    ///
+    /// # Errors
+    /// Returns an error if file metadata or Windows stream enumeration fails.
+    pub fn capture(path: &Path, include_streams: bool) -> Result<Self> {
+        let meta = fs::metadata(path)
+            .with_context(|| format!("failed to read metadata for '{}'", path.display()))?;
+        let created_unix_nanos = meta.created().ok().and_then(system_time_to_unix_nanos);
+        let modified_unix_nanos = meta.modified().ok().and_then(system_time_to_unix_nanos);
+        let windows_attributes = read_windows_attributes(&meta);
+        let named_streams = if include_streams {
+            list_named_streams(path)?
+        } else {
+            Vec::new()
+        };
+
+        Ok(Self {
+            created_unix_nanos,
+            modified_unix_nanos,
+            windows_attributes,
+            named_streams,
+        })
+    }
+
+    #[must_use]
+    pub fn timestamps_differ_from(&self, other: &Self) -> bool {
+        let mod_differs =
+            self.modified_unix_nanos.is_some() && self.modified_unix_nanos != other.modified_unix_nanos;
+        #[cfg(windows)]
+        let created_differs = self.created_unix_nanos.is_some()
+            && self.created_unix_nanos != other.created_unix_nanos;
+        #[cfg(not(windows))]
+        let created_differs = false;
+        mod_differs || created_differs
+    }
+
+    #[must_use]
+    pub fn attributes_differ_from(&self, other: &Self) -> bool {
+        self.windows_attributes.is_some() && self.windows_attributes != other.windows_attributes
+    }
+
+    /// Apply captured timestamps (created + modified) onto `destination`.
+    ///
+    /// # Errors
+    /// Returns an error if opening the destination handle or setting file times fails.
+    pub fn apply_timestamps_to(&self, destination: &DestinationPath) -> Result<()> {
+        if self.created_unix_nanos.is_none() && self.modified_unix_nanos.is_none() {
+            return Ok(());
+        }
+        clear_readonly_if_set(destination)?;
+        let dest_path = destination.as_path();
+        let mut times = FileTimes::new();
+        if let Some(modified) = self.modified_unix_nanos {
+            times = times.set_modified(unix_nanos_to_system_time(modified));
+        }
+        #[cfg(windows)]
+        if let Some(created) = self.created_unix_nanos {
+            times = times.set_created(unix_nanos_to_system_time(created));
+        }
+        let file = OpenOptions::new()
+            .write(true)
+            .open(dest_path)
+            .with_context(|| {
+                format!(
+                    "failed to open '{}' to apply timestamps",
+                    dest_path.display()
+                )
+            })?;
+        file.set_times(times)
+            .with_context(|| format!("failed to set timestamps on '{}'", dest_path.display()))?;
+        Ok(())
+    }
+
+    /// Apply preserved Windows file attributes onto `destination`.
+    ///
+    /// # Errors
+    /// Returns an error if updating attributes fails.
+    #[cfg(windows)]
+    pub fn apply_attributes_to(&self, destination: &DestinationPath) -> Result<()> {
+        let Some(target_masked) = self.windows_attributes else {
+            return Ok(());
+        };
+        let dest_path = destination.as_path();
+        let current = fs::metadata(dest_path)
+            .with_context(|| format!("failed to read attributes on '{}'", dest_path.display()))?
+            .file_attributes();
+        let updated = (current & !PRESERVED_WINDOWS_ATTR_MASK) | target_masked;
+        if updated != current {
+            set_windows_attributes_raw(dest_path, updated)?;
+        }
+        Ok(())
+    }
+
+    /// No-op on non-Windows platforms.
+    ///
+    /// # Errors
+    /// Never returns an error on non-Windows platforms.
+    #[cfg(not(windows))]
+    pub fn apply_attributes_to(&self, _destination: &DestinationPath) -> Result<()> {
+        Ok(())
+    }
 }
 
 fn system_time_to_unix_nanos(time: SystemTime) -> Option<i64> {
@@ -55,30 +168,6 @@ fn unix_nanos_to_system_time(nanos: i64) -> SystemTime {
     }
 }
 
-/// Snapshot timestamps, preserved Windows attributes, and named ADS list for a file.
-///
-/// # Errors
-/// Returns an error if file metadata or Windows stream enumeration fails.
-pub fn snapshot_file_metadata(path: &Path, include_streams: bool) -> Result<FileMetadataSnapshot> {
-    let meta = fs::metadata(path)
-        .with_context(|| format!("failed to read metadata for '{}'", path.display()))?;
-    let created_unix_nanos = meta.created().ok().and_then(system_time_to_unix_nanos);
-    let modified_unix_nanos = meta.modified().ok().and_then(system_time_to_unix_nanos);
-    let windows_attributes = read_windows_attributes(&meta);
-    let named_streams = if include_streams {
-        list_named_streams(path)?
-    } else {
-        Vec::new()
-    };
-
-    Ok(FileMetadataSnapshot {
-        created_unix_nanos,
-        modified_unix_nanos,
-        windows_attributes,
-        named_streams,
-    })
-}
-
 #[cfg(windows)]
 fn read_windows_attributes(meta: &fs::Metadata) -> Option<u32> {
     Some(meta.file_attributes() & PRESERVED_WINDOWS_ATTR_MASK)
@@ -94,7 +183,8 @@ fn read_windows_attributes(_meta: &fs::Metadata) -> Option<u32> {
 /// # Errors
 /// Returns an error if reading or clearing attributes fails.
 #[cfg(windows)]
-pub fn clear_readonly_if_set(path: &Path) -> Result<()> {
+pub fn clear_readonly_if_set(destination: &DestinationPath) -> Result<()> {
+    let path = destination.as_path();
     let Ok(meta) = fs::metadata(path) else {
         return Ok(());
     };
@@ -110,7 +200,7 @@ pub fn clear_readonly_if_set(path: &Path) -> Result<()> {
 /// # Errors
 /// Never returns an error on non-Windows platforms.
 #[cfg(not(windows))]
-pub fn clear_readonly_if_set(_path: &Path) -> Result<()> {
+pub fn clear_readonly_if_set(_destination: &DestinationPath) -> Result<()> {
     Ok(())
 }
 
@@ -137,69 +227,6 @@ fn set_windows_attributes_raw(path: &Path, attrs: u32) -> Result<()> {
     Ok(())
 }
 
-/// Apply timestamps (created + modified) from `oracle_meta` onto `dest_path`.
-///
-/// # Errors
-/// Returns an error if opening the destination handle or setting file times fails.
-pub fn apply_timestamps(dest_path: &Path, oracle_meta: &FileMetadataSnapshot) -> Result<()> {
-    if oracle_meta.created_unix_nanos.is_none() && oracle_meta.modified_unix_nanos.is_none() {
-        return Ok(());
-    }
-    clear_readonly_if_set(dest_path)?;
-    let mut times = FileTimes::new();
-    if let Some(modified) = oracle_meta.modified_unix_nanos {
-        times = times.set_modified(unix_nanos_to_system_time(modified));
-    }
-    #[cfg(windows)]
-    if let Some(created) = oracle_meta.created_unix_nanos {
-        times = times.set_created(unix_nanos_to_system_time(created));
-    }
-    let file = OpenOptions::new()
-        .write(true)
-        .open(dest_path)
-        .with_context(|| {
-            format!(
-                "failed to open '{}' to apply timestamps",
-                dest_path.display()
-            )
-        })?;
-    file.set_times(times)
-        .with_context(|| format!("failed to set timestamps on '{}'", dest_path.display()))?;
-    Ok(())
-}
-
-/// Apply preserved Windows file attributes from `oracle_meta` onto `dest_path`.
-///
-/// # Errors
-/// Returns an error if updating attributes fails.
-#[cfg(windows)]
-pub fn apply_attributes(dest_path: &Path, oracle_meta: &FileMetadataSnapshot) -> Result<()> {
-    let Some(target_masked) = oracle_meta.windows_attributes else {
-        return Ok(());
-    };
-    let current = fs::metadata(dest_path)
-        .with_context(|| format!("failed to read attributes on '{}'", dest_path.display()))?
-        .file_attributes();
-    let updated = (current & !PRESERVED_WINDOWS_ATTR_MASK) | target_masked;
-    if updated != current {
-        set_windows_attributes_raw(dest_path, updated)?;
-    }
-    Ok(())
-}
-
-/// No-op on non-Windows platforms.
-///
-/// # Errors
-/// Never returns an error on non-Windows platforms.
-#[cfg(not(windows))]
-pub fn apply_attributes(_dest_path: &Path, _oracle_meta: &FileMetadataSnapshot) -> Result<()> {
-    Ok(())
-}
-
-/// List sorted NTFS Alternate Data Stream names (excluding unnamed `::$DATA`).
-///
-/// # Errors
-/// Returns an error if the file cannot be opened or stream enumeration fails.
 #[cfg(windows)]
 pub fn list_named_streams(path: &Path) -> Result<Vec<String>> {
     use windows::Win32::Foundation::ERROR_HANDLE_EOF;
@@ -263,9 +290,8 @@ fn parse_named_stream_records(bytes: &[u8]) -> Result<Vec<String>> {
             break;
         }
         let next = u32::from_le_bytes(bytes[cursor..cursor + 4].try_into()?);
-        let name_len = usize::try_from(u32::from_le_bytes(
-            bytes[cursor + 4..cursor + 8].try_into()?,
-        ))?;
+        let name_len =
+            usize::try_from(u32::from_le_bytes(bytes[cursor + 4..cursor + 8].try_into()?))?;
         let name_start = cursor + name_offset;
         let name_end = name_start.saturating_add(name_len);
         if name_end <= bytes.len() && name_len.is_multiple_of(2) {
@@ -329,10 +355,10 @@ fn streams_bytes_equal(oracle_stream: &Path, dest_stream: &Path) -> Result<bool>
 /// Compare all named Alternate Data Streams between oracle and destination byte-for-byte.
 ///
 /// # Errors
-/// Returns an error if stream enumeration or reading fails.
+/// Returns an error if stream reading fails.
 pub fn named_streams_differ(
-    oracle_path: &Path,
-    dest_path: &Path,
+    oracle: &OraclePath,
+    destination: &DestinationPath,
     oracle_streams: &[String],
     dest_streams: &[String],
 ) -> Result<bool> {
@@ -340,8 +366,8 @@ pub fn named_streams_differ(
         return Ok(true);
     }
     for stream in oracle_streams {
-        let o_ads = ads_path(oracle_path, stream);
-        let d_ads = ads_path(dest_path, stream);
+        let o_ads = ads_path(oracle.as_path(), stream);
+        let d_ads = ads_path(destination.as_path(), stream);
         if !streams_bytes_equal(&o_ads, &d_ads)? {
             return Ok(true);
         }
@@ -353,8 +379,10 @@ pub fn named_streams_differ(
 ///
 /// # Errors
 /// Returns an error if copying, verifying, or removing a named stream fails.
-pub fn sync_named_streams(oracle_path: &Path, dest_path: &Path) -> Result<()> {
-    clear_readonly_if_set(dest_path)?;
+pub fn sync_named_streams(oracle: &OraclePath, destination: &DestinationPath) -> Result<()> {
+    clear_readonly_if_set(destination)?;
+    let oracle_path = oracle.as_path();
+    let dest_path = destination.as_path();
     let oracle_streams = list_named_streams(oracle_path)?;
     let dest_streams = list_named_streams(dest_path)?;
 
