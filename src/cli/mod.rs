@@ -2,11 +2,13 @@ pub mod facet_shape;
 pub mod global_args;
 pub mod output;
 pub mod plan;
+pub mod reconcile;
 pub mod transfer;
 
 use crate::cli::global_args::GlobalArgs;
 use crate::cli::output::CliOutput;
 use crate::cli::plan::PlanArgs;
+use crate::cli::reconcile::ReconcileArgs;
 use crate::cli::transfer::TransferArgs;
 use arbitrary::Arbitrary;
 use eyre::Context;
@@ -49,7 +51,7 @@ impl Cli {
                 transfer::TransferCommand::Receive(args) => args.invoke_early(),
                 transfer::TransferCommand::ValidateManifest(_) => Ok(None),
             },
-            Command::Plan(_) => Ok(None),
+            Command::Plan(_) | Command::Reconcile(_) => Ok(None),
         }
     }
 
@@ -82,6 +84,8 @@ impl Cli {
 pub enum Command {
     /// Create, inspect, and validate move plans.
     Plan(PlanArgs),
+    /// Plan, apply, and byte-verify offline-oracle copy reconciliations.
+    Reconcile(ReconcileArgs),
     /// Validate or send approved transfer inputs.
     Transfer(TransferArgs),
 }
@@ -91,6 +95,7 @@ impl Command {
     pub const fn name(&self) -> &'static str {
         match self {
             Self::Plan(_) => "plan",
+            Self::Reconcile(_) => "reconcile",
             Self::Transfer(_) => "transfer",
         }
     }
@@ -101,6 +106,7 @@ impl Command {
         cancellation_scope.bail_if_cancelled()?;
         match self {
             Command::Plan(args) => args.invoke().await,
+            Command::Reconcile(args) => args.invoke(&cancellation_scope),
             Command::Transfer(args) => args.invoke().await,
         }
     }

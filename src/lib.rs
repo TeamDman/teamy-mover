@@ -5,6 +5,8 @@ pub mod cli;
 mod elapsed_duration;
 pub mod logging_init;
 pub mod planning;
+pub mod reconcile;
+pub mod reconcile_metadata;
 pub mod transfer;
 #[cfg(windows)]
 mod windows_startup;

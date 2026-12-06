@@ -1,0 +1,396 @@
+//! File timestamps, Windows attributes, and NTFS Alternate Data Streams (ADS)
+//! inspection, comparison, and replication helpers for `reconcile`.
+
+use eyre::Context;
+use eyre::Result;
+use std::fs::File;
+use std::fs::FileTimes;
+use std::fs::OpenOptions;
+use std::fs::{self};
+use std::io::Read;
+use std::io::Write;
+#[cfg(windows)]
+use std::os::windows::fs::FileTimesExt;
+#[cfg(windows)]
+use std::os::windows::fs::MetadataExt;
+#[cfg(windows)]
+use std::os::windows::io::AsRawHandle;
+use std::path::Path;
+use std::path::PathBuf;
+use std::time::Duration;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
+
+const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+#[cfg(windows)]
+const STREAM_INFO_BUFFER_BYTES: usize = 64 * 1024;
+/// User-meaningful NTFS attributes: ReadOnly (0x1), Hidden (0x2), System (0x4), Archive (0x20).
+#[cfg(windows)]
+const PRESERVED_WINDOWS_ATTR_MASK: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004 | 0x0000_0020;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_READONLY_BIT: u32 = 0x0000_0001;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FileMetadataSnapshot {
+    pub created_unix_nanos: Option<i64>,
+    pub modified_unix_nanos: Option<i64>,
+    pub windows_attributes: Option<u32>,
+    pub named_streams: Vec<String>,
+}
+
+fn system_time_to_unix_nanos(time: SystemTime) -> Option<i64> {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(dur) => i64::try_from(dur.as_nanos()).ok(),
+        Err(err) => i64::try_from(err.duration().as_nanos())
+            .ok()
+            .and_then(i64::checked_neg),
+    }
+}
+
+fn unix_nanos_to_system_time(nanos: i64) -> SystemTime {
+    if nanos >= 0 {
+        UNIX_EPOCH + Duration::from_nanos(nanos.cast_unsigned())
+    } else {
+        UNIX_EPOCH - Duration::from_nanos(nanos.unsigned_abs())
+    }
+}
+
+/// Snapshot timestamps, preserved Windows attributes, and named ADS list for a file.
+///
+/// # Errors
+/// Returns an error if file metadata or Windows stream enumeration fails.
+pub fn snapshot_file_metadata(path: &Path, include_streams: bool) -> Result<FileMetadataSnapshot> {
+    let meta = fs::metadata(path)
+        .with_context(|| format!("failed to read metadata for '{}'", path.display()))?;
+    let created_unix_nanos = meta.created().ok().and_then(system_time_to_unix_nanos);
+    let modified_unix_nanos = meta.modified().ok().and_then(system_time_to_unix_nanos);
+    let windows_attributes = read_windows_attributes(&meta);
+    let named_streams = if include_streams {
+        list_named_streams(path)?
+    } else {
+        Vec::new()
+    };
+
+    Ok(FileMetadataSnapshot {
+        created_unix_nanos,
+        modified_unix_nanos,
+        windows_attributes,
+        named_streams,
+    })
+}
+
+#[cfg(windows)]
+fn read_windows_attributes(meta: &fs::Metadata) -> Option<u32> {
+    Some(meta.file_attributes() & PRESERVED_WINDOWS_ATTR_MASK)
+}
+
+#[cfg(not(windows))]
+fn read_windows_attributes(_meta: &fs::Metadata) -> Option<u32> {
+    None
+}
+
+/// Clear the Windows `FILE_ATTRIBUTE_READONLY` bit if set so a destination file can be updated.
+///
+/// # Errors
+/// Returns an error if reading or clearing attributes fails.
+#[cfg(windows)]
+pub fn clear_readonly_if_set(path: &Path) -> Result<()> {
+    let Ok(meta) = fs::metadata(path) else {
+        return Ok(());
+    };
+    let attrs = meta.file_attributes();
+    if (attrs & FILE_ATTRIBUTE_READONLY_BIT) != 0 {
+        set_windows_attributes_raw(path, attrs & !FILE_ATTRIBUTE_READONLY_BIT)?;
+    }
+    Ok(())
+}
+
+/// No-op on non-Windows platforms.
+///
+/// # Errors
+/// Never returns an error on non-Windows platforms.
+#[cfg(not(windows))]
+pub fn clear_readonly_if_set(_path: &Path) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(windows)]
+fn set_windows_attributes_raw(path: &Path, attrs: u32) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
+    use windows::Win32::Storage::FileSystem::SetFileAttributesW;
+    use windows::core::PCWSTR;
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `wide` is NUL-terminated and lives for the duration of the synchronous Win32 call.
+    unsafe { SetFileAttributesW(PCWSTR(wide.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(attrs)) }
+        .with_context(|| {
+            format!(
+                "failed to set Windows file attributes 0x{attrs:x} on '{}'",
+                path.display()
+            )
+        })?;
+    Ok(())
+}
+
+/// Apply timestamps (created + modified) from `oracle_meta` onto `dest_path`.
+///
+/// # Errors
+/// Returns an error if opening the destination handle or setting file times fails.
+pub fn apply_timestamps(dest_path: &Path, oracle_meta: &FileMetadataSnapshot) -> Result<()> {
+    if oracle_meta.created_unix_nanos.is_none() && oracle_meta.modified_unix_nanos.is_none() {
+        return Ok(());
+    }
+    clear_readonly_if_set(dest_path)?;
+    let mut times = FileTimes::new();
+    if let Some(modified) = oracle_meta.modified_unix_nanos {
+        times = times.set_modified(unix_nanos_to_system_time(modified));
+    }
+    #[cfg(windows)]
+    if let Some(created) = oracle_meta.created_unix_nanos {
+        times = times.set_created(unix_nanos_to_system_time(created));
+    }
+    let file = OpenOptions::new()
+        .write(true)
+        .open(dest_path)
+        .with_context(|| {
+            format!(
+                "failed to open '{}' to apply timestamps",
+                dest_path.display()
+            )
+        })?;
+    file.set_times(times)
+        .with_context(|| format!("failed to set timestamps on '{}'", dest_path.display()))?;
+    Ok(())
+}
+
+/// Apply preserved Windows file attributes from `oracle_meta` onto `dest_path`.
+///
+/// # Errors
+/// Returns an error if updating attributes fails.
+#[cfg(windows)]
+pub fn apply_attributes(dest_path: &Path, oracle_meta: &FileMetadataSnapshot) -> Result<()> {
+    let Some(target_masked) = oracle_meta.windows_attributes else {
+        return Ok(());
+    };
+    let current = fs::metadata(dest_path)
+        .with_context(|| format!("failed to read attributes on '{}'", dest_path.display()))?
+        .file_attributes();
+    let updated = (current & !PRESERVED_WINDOWS_ATTR_MASK) | target_masked;
+    if updated != current {
+        set_windows_attributes_raw(dest_path, updated)?;
+    }
+    Ok(())
+}
+
+/// No-op on non-Windows platforms.
+///
+/// # Errors
+/// Never returns an error on non-Windows platforms.
+#[cfg(not(windows))]
+pub fn apply_attributes(_dest_path: &Path, _oracle_meta: &FileMetadataSnapshot) -> Result<()> {
+    Ok(())
+}
+
+/// List sorted NTFS Alternate Data Stream names (excluding unnamed `::$DATA`).
+///
+/// # Errors
+/// Returns an error if the file cannot be opened or stream enumeration fails.
+#[cfg(windows)]
+pub fn list_named_streams(path: &Path) -> Result<Vec<String>> {
+    use windows::Win32::Foundation::ERROR_HANDLE_EOF;
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::Foundation::GetLastError;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Foundation::SetLastError;
+    use windows::Win32::Storage::FileSystem::FileStreamInfo;
+    use windows::Win32::Storage::FileSystem::GetFileInformationByHandleEx;
+
+    let file = File::open(path)
+        .with_context(|| format!("failed to open '{}' to list streams", path.display()))?;
+    let mut buffer = vec![0_u64; STREAM_INFO_BUFFER_BYTES / std::mem::size_of::<u64>()];
+    // SAFETY: SetLastError writes thread-local error state synchronously.
+    unsafe { SetLastError(ERROR_SUCCESS) };
+    // SAFETY: `file` handle is live and `buffer` is 8-byte aligned with exact byte length.
+    let call_result = unsafe {
+        GetFileInformationByHandleEx(
+            HANDLE(file.as_raw_handle()),
+            FileStreamInfo,
+            buffer.as_mut_ptr().cast(),
+            u32::try_from(STREAM_INFO_BUFFER_BYTES)?,
+        )
+    };
+    // SAFETY: GetLastError reads thread-local error state immediately after the call.
+    let last_error = unsafe { GetLastError() };
+    let empty_buffer = || buffer.iter().all(|word| *word == 0);
+
+    match call_result {
+        Ok(()) if last_error == ERROR_HANDLE_EOF && empty_buffer() => return Ok(Vec::new()),
+        Ok(()) => {}
+        Err(err)
+            if err.code() == windows::core::HRESULT::from_win32(ERROR_HANDLE_EOF.0)
+                && empty_buffer() =>
+        {
+            return Ok(Vec::new());
+        }
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("failed to enumerate streams for '{}'", path.display()));
+        }
+    }
+
+    // SAFETY: `buffer` is initialized and this byte slice does not outlive `buffer`.
+    let bytes = unsafe {
+        std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), STREAM_INFO_BUFFER_BYTES)
+    };
+    parse_named_stream_records(bytes)
+}
+
+#[cfg(windows)]
+fn parse_named_stream_records(bytes: &[u8]) -> Result<Vec<String>> {
+    use windows::Win32::Storage::FileSystem::FILE_STREAM_INFO;
+
+    let name_offset = std::mem::offset_of!(FILE_STREAM_INFO, StreamName);
+    let mut streams = Vec::new();
+    let mut cursor: usize = 0;
+
+    loop {
+        if cursor.saturating_add(name_offset) > bytes.len() {
+            break;
+        }
+        let next = u32::from_le_bytes(bytes[cursor..cursor + 4].try_into()?);
+        let name_len = usize::try_from(u32::from_le_bytes(
+            bytes[cursor + 4..cursor + 8].try_into()?,
+        ))?;
+        let name_start = cursor + name_offset;
+        let name_end = name_start.saturating_add(name_len);
+        if name_end <= bytes.len() && name_len.is_multiple_of(2) {
+            let utf16: Vec<u16> = bytes[name_start..name_end]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u16::from_le_bytes(*pair))
+                .collect();
+            let full_name = String::from_utf16_lossy(&utf16);
+            if full_name != "::$DATA"
+                && let Some(stripped) = full_name
+                    .strip_prefix(':')
+                    .and_then(|rest| rest.strip_suffix(":$DATA"))
+                && !stripped.is_empty()
+            {
+                streams.push(stripped.to_string());
+            }
+        }
+        if next == 0 {
+            break;
+        }
+        cursor = cursor.saturating_add(usize::try_from(next)?);
+    }
+
+    streams.sort();
+    Ok(streams)
+}
+
+#[cfg(not(windows))]
+pub fn list_named_streams(_path: &Path) -> Result<Vec<String>> {
+    Ok(Vec::new())
+}
+
+fn ads_path(base_path: &Path, stream_name: &str) -> PathBuf {
+    let mut os = base_path.as_os_str().to_os_string();
+    os.push(":");
+    os.push(stream_name);
+    PathBuf::from(os)
+}
+
+fn streams_bytes_equal(oracle_stream: &Path, dest_stream: &Path) -> Result<bool> {
+    let mut f1 = File::open(oracle_stream)
+        .with_context(|| format!("failed to open stream '{}'", oracle_stream.display()))?;
+    let mut f2 = File::open(dest_stream)
+        .with_context(|| format!("failed to open stream '{}'", dest_stream.display()))?;
+    let mut b1 = vec![0_u8; STREAM_CHUNK_BYTES];
+    let mut b2 = vec![0_u8; STREAM_CHUNK_BYTES];
+    loop {
+        let n1 = f1.read(&mut b1)?;
+        let n2 = f2.read(&mut b2)?;
+        if n1 == 0 && n2 == 0 {
+            return Ok(true);
+        }
+        if n1 != n2 || b1[..n1] != b2[..n2] {
+            return Ok(false);
+        }
+    }
+}
+
+/// Compare all named Alternate Data Streams between oracle and destination byte-for-byte.
+///
+/// # Errors
+/// Returns an error if stream enumeration or reading fails.
+pub fn named_streams_differ(
+    oracle_path: &Path,
+    dest_path: &Path,
+    oracle_streams: &[String],
+    dest_streams: &[String],
+) -> Result<bool> {
+    if oracle_streams != dest_streams {
+        return Ok(true);
+    }
+    for stream in oracle_streams {
+        let o_ads = ads_path(oracle_path, stream);
+        let d_ads = ads_path(dest_path, stream);
+        if !streams_bytes_equal(&o_ads, &d_ads)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Replicate oracle's named Alternate Data Streams onto destination and remove stale destination streams.
+///
+/// # Errors
+/// Returns an error if copying, verifying, or removing a named stream fails.
+pub fn sync_named_streams(oracle_path: &Path, dest_path: &Path) -> Result<()> {
+    clear_readonly_if_set(dest_path)?;
+    let oracle_streams = list_named_streams(oracle_path)?;
+    let dest_streams = list_named_streams(dest_path)?;
+
+    for stale in dest_streams
+        .iter()
+        .filter(|stream| !oracle_streams.contains(stream))
+    {
+        let stale_path = ads_path(dest_path, stale);
+        fs::remove_file(&stale_path)
+            .with_context(|| format!("failed to remove stale stream '{}'", stale_path.display()))?;
+    }
+
+    for stream in &oracle_streams {
+        let src = ads_path(oracle_path, stream);
+        let dst = ads_path(dest_path, stream);
+        let mut reader =
+            File::open(&src).with_context(|| format!("failed to open '{}'", src.display()))?;
+        let mut writer =
+            File::create(&dst).with_context(|| format!("failed to create '{}'", dst.display()))?;
+        let mut buf = vec![0_u8; STREAM_CHUNK_BYTES];
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            writer.write_all(&buf[..n])?;
+        }
+        writer.sync_all()?;
+        drop(writer);
+        if !streams_bytes_equal(&src, &dst)? {
+            eyre::bail!(
+                "post-copy verification failed for alternate data stream '{}'",
+                dst.display()
+            );
+        }
+    }
+
+    Ok(())
+}
