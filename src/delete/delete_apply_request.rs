@@ -1,9 +1,19 @@
 use super::delete_action::DeleteAction;
+use super::delete_action_v2::DeleteActionV2;
 use super::delete_apply_report::DeleteApplyReport;
 use super::delete_apply_state_v1::DeleteApplyStateV1;
 use super::delete_entry::DeleteEntry;
+use super::delete_entry_v2::DeleteEntryV2;
+use super::delete_mode::DeleteMode;
+use super::delete_plan_document::DeletePlanDocument;
 use super::delete_plan_v1::DeletePlanV1;
+use super::delete_plan_v2::DeletePlanV2;
+use super::delete_root_id::DeleteRootId;
 use super::delete_root_path::DeleteRootPath;
+use super::expected_dir_node::ExpectedDirNode;
+use super::expected_dir_node::is_reparse_point;
+use super::permanent_delete_path::PermanentDeletePath;
+use super::recycle_path::RecyclePath;
 use crate::reconcile::PlanFilePath;
 use crate::reconcile::ReconcileEntryId;
 use crate::reconcile::ReconcileFailure;
@@ -15,8 +25,11 @@ use eyre::Context;
 use eyre::Result;
 use eyre::bail;
 use facet::Facet;
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fs;
+use std::io;
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,7 +40,7 @@ use tokio::task::JoinSet;
 const CHECKPOINT_BATCH_SIZE: u64 = 256;
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(2);
 
-/// Serializable domain request to apply a saved v1 delete plan with resumable checkpoints.
+/// Serializable domain request to apply a saved v1 or v2 delete plan with resumable checkpoints.
 #[derive(Facet, Clone, Debug, PartialEq, Eq)]
 #[facet(deny_unknown_fields)]
 pub struct DeleteApplyRequest {
@@ -55,9 +68,16 @@ struct DeleteApplyCounters {
 
 struct DeleteEntryOutcome {
     entry_id: ReconcileEntryId,
+    root_id: Option<DeleteRootId>,
     relative_path: RelativePath,
     size_bytes: u64,
     result: Result<()>,
+}
+
+struct ValidatedRootV2 {
+    root: Option<DeleteRootPath>,
+    label: Option<String>,
+    remove_root_if_empty: bool,
 }
 
 fn default_delete_concurrency() -> usize {
@@ -68,17 +88,27 @@ fn default_delete_concurrency() -> usize {
 }
 
 impl DeleteApplyRequest {
-    /// Execute a saved delete plan asynchronously with bounded parallelism, cooperative cancellation,
-    /// clean in-flight drain, and batched atomic checkpoint persistence.
+    /// Execute a saved v1 or v2 delete plan asynchronously with bounded parallelism, cooperative
+    /// cancellation, clean in-flight drain, and batched atomic checkpoint persistence.
     ///
     /// # Errors
     /// Returns an error if the plan has unacknowledged plan errors, a target matches nothing,
-    /// plan/state IO fails, or `--fail-fast` triggers.
+    /// plan/state IO fails, a root is invalid/protected, or `--fail-fast` triggers.
     pub async fn execute_async(
         &self,
         cancellation_scope: &CancellationScope,
     ) -> Result<DeleteApplyReport> {
-        let plan = DeletePlanV1::load(&self.plan_file)?;
+        match DeletePlanDocument::load(&self.plan_file)? {
+            DeletePlanDocument::V1(plan) => self.execute_v1_async(plan, cancellation_scope).await,
+            DeletePlanDocument::V2(plan) => self.execute_v2_async(plan, cancellation_scope).await,
+        }
+    }
+
+    async fn execute_v1_async(
+        &self,
+        plan: DeletePlanV1,
+        cancellation_scope: &CancellationScope,
+    ) -> Result<DeleteApplyReport> {
         let plan_error_entries = plan
             .entries
             .iter()
@@ -88,7 +118,7 @@ impl DeleteApplyRequest {
             .plan_errors
             .len()
             .max(plan_error_entries)
-            .max(plan.summary.plan_error_count as usize);
+            .max(usize::try_from(plan.summary.plan_error_count).unwrap_or(usize::MAX));
         if total_plan_errors > 0 && !self.allow_plan_errors {
             bail!(
                 "delete plan '{}' has {} entries skipped due to planning errors; review `plan_errors` and re-run with `--allow-plan-errors` to acknowledge and apply remaining entries",
@@ -97,7 +127,6 @@ impl DeleteApplyRequest {
             );
         }
 
-        // Re-validate root safety guard before any deletion executes.
         let validated_root = plan.root.canonicalize_and_validate()?;
 
         for target in &self.targets {
@@ -123,24 +152,27 @@ impl DeleteApplyRequest {
         let pending_entries: Vec<DeleteEntry> = plan
             .entries
             .into_iter()
-            .filter(|entry| !should_skip_delete(entry, &self.targets, &completed_set, &mut counters))
+            .filter(|entry| {
+                !should_skip_delete(entry, &self.targets, &completed_set, &mut counters)
+            })
             .collect();
 
         let pending_files = pending_entries.len() as u64;
         let pending_bytes: u64 = pending_entries.iter().map(|entry| entry.size_bytes).sum();
-        let mut progress = ReconcileProgressTracker::new("delete-apply", pending_files, pending_bytes);
+        let mut progress =
+            ReconcileProgressTracker::new("delete-apply", pending_files, pending_bytes);
 
         let root = Arc::new(validated_root);
-        // Recycle-bin shell calls serialize cleanly on fewer workers; permanent delete scales up.
         let concurrency = match plan.mode {
-            super::delete_mode::DeleteMode::RecycleBin => 4,
-            super::delete_mode::DeleteMode::Permanent => default_delete_concurrency(),
+            DeleteMode::RecycleBin => 4,
+            DeleteMode::Permanent => default_delete_concurrency(),
         };
 
         let mut join_set: JoinSet<DeleteEntryOutcome> = JoinSet::new();
         let mut dirty_since_checkpoint: u64 = 0;
         let mut last_checkpoint = Instant::now();
         let mut fail_fast_error: Option<eyre::Report> = None;
+        let mut failed_roots: HashSet<DeleteRootId> = HashSet::new();
 
         for entry in pending_entries {
             if cancellation_scope.is_cancelled() {
@@ -157,6 +189,7 @@ impl DeleteApplyRequest {
                         joined,
                         &mut state,
                         &mut completed_set,
+                        &mut failed_roots,
                         &mut counters,
                         &mut progress,
                         &mut dirty_since_checkpoint,
@@ -206,11 +239,10 @@ impl DeleteApplyRequest {
                     }
                 })
                 .await
-                .unwrap_or_else(|join_err| {
-                    Err(eyre::eyre!("delete worker panicked: {join_err}"))
-                });
+                .unwrap_or_else(|join_err| Err(eyre::eyre!("delete worker panicked: {join_err}")));
                 DeleteEntryOutcome {
                     entry_id,
+                    root_id: None,
                     relative_path,
                     size_bytes,
                     result,
@@ -218,12 +250,12 @@ impl DeleteApplyRequest {
             });
         }
 
-        // Always drain in-flight tasks cleanly before flushing checkpoint.
         while let Some(joined) = join_set.join_next().await {
             handle_delete_outcome(
                 joined,
                 &mut state,
                 &mut completed_set,
+                &mut failed_roots,
                 &mut counters,
                 &mut progress,
                 &mut dirty_since_checkpoint,
@@ -271,6 +303,271 @@ impl DeleteApplyRequest {
         })
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "multi-root v2 delete apply keeps root validation, bounded dispatch, checkpointing, and empty-root pruning together"
+    )]
+    async fn execute_v2_async(
+        &self,
+        plan: DeletePlanV2,
+        cancellation_scope: &CancellationScope,
+    ) -> Result<DeleteApplyReport> {
+        let plan_error_entries = plan
+            .entries
+            .iter()
+            .filter(|entry| entry.action == DeleteActionV2::SkipPlanError)
+            .count();
+        let total_plan_errors = plan
+            .plan_errors
+            .len()
+            .max(plan_error_entries)
+            .max(usize::try_from(plan.summary.plan_error_count).unwrap_or(usize::MAX));
+        if total_plan_errors > 0 && !self.allow_plan_errors {
+            bail!(
+                "delete plan '{}' has {} entries skipped due to planning errors; review `plan_errors` and re-run with `--allow-plan-errors` to acknowledge and apply remaining entries",
+                self.plan_file.display(),
+                total_plan_errors
+            );
+        }
+
+        // Validate every root before touching any file: reject protected roots, reparse roots,
+        // and overlapping/nested roots. Missing roots are allowed only after passing raw-path
+        // protection checks so resumed runs stay idempotent.
+        let mut validated_roots: HashMap<DeleteRootId, ValidatedRootV2> =
+            HashMap::with_capacity(plan.roots.len());
+        let mut existing_roots_for_overlap: Vec<DeleteRootPath> = Vec::new();
+        for spec in &plan.roots {
+            spec.root.validate_path_not_protected()?;
+            let validated = match fs::symlink_metadata(spec.root.as_path()) {
+                Ok(_) => {
+                    let canonical = spec.root.canonicalize_and_validate()?;
+                    existing_roots_for_overlap.push(canonical.clone());
+                    Some(canonical)
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!(
+                            "failed to inspect delete root '{}' in v2 plan",
+                            spec.root.display()
+                        )
+                    });
+                }
+            };
+            validated_roots.insert(
+                spec.root_id,
+                ValidatedRootV2 {
+                    root: validated,
+                    label: spec.label.clone(),
+                    remove_root_if_empty: spec.remove_root_if_empty,
+                },
+            );
+        }
+        let overlap_refs: Vec<&DeleteRootPath> = existing_roots_for_overlap.iter().collect();
+        DeleteRootPath::validate_no_overlaps(&overlap_refs)?;
+
+        for target in &self.targets {
+            if !plan
+                .entries
+                .iter()
+                .any(|entry| target_matches_v2(target, entry, &validated_roots))
+            {
+                bail!(
+                    "target '{}' did not match any entry in delete plan '{}'",
+                    target.as_str(),
+                    self.plan_file.display()
+                );
+            }
+        }
+
+        let mut state = DeleteApplyStateV1::load_or_init(&self.state_file, &self.plan_file)?;
+        let mut completed_set: HashSet<ReconcileEntryId> =
+            state.completed_ids.iter().copied().collect();
+        state.failed.clear();
+
+        let mut counters = DeleteApplyCounters::default();
+        let mut roots_with_skips: HashSet<DeleteRootId> = HashSet::new();
+        let mut pending_entries: Vec<DeleteEntryV2> = Vec::new();
+        for entry in plan.entries {
+            if should_skip_delete_v2(
+                &entry,
+                &self.targets,
+                &validated_roots,
+                &completed_set,
+                &mut counters,
+                &mut roots_with_skips,
+            ) {
+                continue;
+            }
+            pending_entries.push(entry);
+        }
+
+        let pending_count = pending_entries.len() as u64;
+        let pending_bytes: u64 = pending_entries.iter().map(|entry| entry.size_bytes).sum();
+        let mut progress =
+            ReconcileProgressTracker::new("delete-apply", pending_count, pending_bytes);
+
+        let roots_arc: Arc<HashMap<DeleteRootId, Option<DeleteRootPath>>> = Arc::new(
+            validated_roots
+                .iter()
+                .map(|(&id, info)| (id, info.root.clone()))
+                .collect(),
+        );
+        let concurrency = match plan.mode {
+            DeleteMode::RecycleBin => 4,
+            DeleteMode::Permanent => default_delete_concurrency(),
+        };
+
+        let mut join_set: JoinSet<DeleteEntryOutcome> = JoinSet::new();
+        let mut dirty_since_checkpoint: u64 = 0;
+        let mut last_checkpoint = Instant::now();
+        let mut fail_fast_error: Option<eyre::Report> = None;
+        let mut failed_roots: HashSet<DeleteRootId> = HashSet::new();
+
+        for entry in pending_entries {
+            if cancellation_scope.is_cancelled() {
+                counters.cancelled = true;
+                break;
+            }
+            if fail_fast_error.is_some() {
+                break;
+            }
+
+            while join_set.len() >= concurrency {
+                if let Some(joined) = join_set.join_next().await {
+                    handle_delete_outcome(
+                        joined,
+                        &mut state,
+                        &mut completed_set,
+                        &mut failed_roots,
+                        &mut counters,
+                        &mut progress,
+                        &mut dirty_since_checkpoint,
+                        self.fail_fast,
+                        cancellation_scope,
+                        &mut fail_fast_error,
+                    );
+                    maybe_flush_delete_checkpoint(
+                        &state,
+                        &self.state_file,
+                        &mut dirty_since_checkpoint,
+                        &mut last_checkpoint,
+                    )?;
+                    if fail_fast_error.is_some() || counters.cancelled {
+                        break;
+                    }
+                }
+            }
+
+            if cancellation_scope.is_cancelled() {
+                counters.cancelled = true;
+                break;
+            }
+            if fail_fast_error.is_some() {
+                break;
+            }
+
+            let worker_roots = Arc::clone(&roots_arc);
+            let worker_scope = cancellation_scope.clone();
+            join_set.spawn(async move {
+                let entry_id = entry.id;
+                let root_id = entry.root_id;
+                let relative_path = entry.relative_path.clone();
+                let size_bytes = entry.size_bytes;
+                let result = tokio::task::spawn_blocking(move || {
+                    worker_scope.bail_if_cancelled()?;
+                    let Some(Some(root_path)) = worker_roots.get(&root_id) else {
+                        return Ok(());
+                    };
+                    execute_delete_entry_v2(
+                        root_path,
+                        &entry.relative_path,
+                        entry.action,
+                        entry.expected_tree.as_ref(),
+                        &worker_scope,
+                    )
+                })
+                .await
+                .unwrap_or_else(|join_err| Err(eyre::eyre!("delete worker panicked: {join_err}")));
+                DeleteEntryOutcome {
+                    entry_id,
+                    root_id: Some(root_id),
+                    relative_path,
+                    size_bytes,
+                    result,
+                }
+            });
+        }
+
+        while let Some(joined) = join_set.join_next().await {
+            handle_delete_outcome(
+                joined,
+                &mut state,
+                &mut completed_set,
+                &mut failed_roots,
+                &mut counters,
+                &mut progress,
+                &mut dirty_since_checkpoint,
+                self.fail_fast,
+                cancellation_scope,
+                &mut fail_fast_error,
+            );
+        }
+        progress.emit();
+
+        state.completed_ids.sort();
+        state.failed.sort_by_key(|failure| failure.entry_id);
+        state.save_atomic(&self.state_file)?;
+
+        if let Some(err) = fail_fast_error {
+            return Err(err);
+        }
+
+        let mut empty_dirs_pruned: u64 = 0;
+        if self.prune_empty_dirs && !counters.cancelled {
+            for (root_id, info) in &validated_roots {
+                if !info.remove_root_if_empty
+                    || failed_roots.contains(root_id)
+                    || roots_with_skips.contains(root_id)
+                {
+                    continue;
+                }
+                let Some(root_path) = &info.root else {
+                    continue;
+                };
+                match fs::remove_dir(root_path.as_path()) {
+                    Ok(()) => {
+                        empty_dirs_pruned = empty_dirs_pruned.saturating_add(1);
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        tracing::info!(
+                            root = %root_path.display(),
+                            error = %err,
+                            "Preserving non-empty delete root"
+                        );
+                    }
+                }
+            }
+        }
+
+        Ok(DeleteApplyReport {
+            plan_file: self.plan_file.clone(),
+            state_file: self.state_file.clone(),
+            mode: plan.mode,
+            completed_total: state.completed_ids.len() as u64,
+            deleted_this_run: counters.deleted_this_run,
+            resumed_already_completed: counters.resumed_already_completed,
+            skipped_excluded: counters.skipped_excluded,
+            skipped_plan_errors: counters.skipped_plan_errors,
+            skipped_untargeted: counters.skipped_untargeted,
+            bytes_deleted_this_run: counters.bytes_deleted_this_run,
+            empty_dirs_pruned,
+            cancelled: counters.cancelled,
+            failed: state.failed,
+        })
+    }
+
     /// Synchronous convenience wrapper for tests and sync callers.
     ///
     /// # Errors
@@ -287,6 +584,142 @@ impl DeleteApplyRequest {
             .wrap_err("failed to build tokio runtime for delete apply")?;
         runtime.block_on(self.execute_async(cancellation_scope))
     }
+}
+
+fn execute_delete_entry_v2(
+    root: &DeleteRootPath,
+    relative: &RelativePath,
+    action: DeleteActionV2,
+    expected_tree: Option<&ExpectedDirNode>,
+    cancellation: &CancellationScope,
+) -> Result<()> {
+    let full_path = root.as_path().join(relative.as_str());
+    match action {
+        DeleteActionV2::RecycleFile => {
+            if !ensure_file_target(&full_path, true)? {
+                return Ok(());
+            }
+            RecyclePath::from_root_join(full_path).send_to_recycle_bin()
+        }
+        DeleteActionV2::PermanentDeleteFile => {
+            if !ensure_file_target(&full_path, false)? {
+                return Ok(());
+            }
+            PermanentDeletePath::from_root_join(full_path).remove_permanently()
+        }
+        DeleteActionV2::RecycleDirectory => {
+            let tree = expected_tree.ok_or_else(|| {
+                eyre::eyre!(
+                    "missing expected_tree for directory recycle '{}'",
+                    full_path.display()
+                )
+            })?;
+            if !tree.verify_directory_subset(&full_path, cancellation)? {
+                return Ok(());
+            }
+            RecyclePath::from_root_join(full_path).send_to_recycle_bin()
+        }
+        DeleteActionV2::PermanentDeleteDirectory => {
+            let tree = expected_tree.ok_or_else(|| {
+                eyre::eyre!(
+                    "missing expected_tree for permanent directory deletion '{}'",
+                    full_path.display()
+                )
+            })?;
+            tree.remove_verified_permanently(&full_path, cancellation)
+        }
+        DeleteActionV2::SkipExcluded | DeleteActionV2::SkipPlanError => Ok(()),
+    }
+}
+
+fn ensure_file_target(path: &Path, reject_reparse: bool) -> Result<bool> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!(
+                    "failed to inspect file '{}' before deletion",
+                    path.display()
+                )
+            });
+        }
+    };
+    if reject_reparse && (meta.file_type().is_symlink() || is_reparse_point(&meta)) {
+        bail!(
+            "refusing to recycle symlink or NTFS reparse point '{}'",
+            path.display()
+        );
+    }
+    if meta.is_dir() && !meta.file_type().is_symlink() {
+        bail!(
+            "refusing to execute file deletion on directory '{}'",
+            path.display()
+        );
+    }
+    Ok(true)
+}
+
+fn target_matches_v2(
+    target: &TargetPrefix,
+    entry: &DeleteEntryV2,
+    roots: &HashMap<DeleteRootId, ValidatedRootV2>,
+) -> bool {
+    if target.matches(&entry.relative_path) {
+        return true;
+    }
+    if let Some(info) = roots.get(&entry.root_id)
+        && let Some(label) = &info.label
+    {
+        let labeled = RelativePath::from_relative_path(Path::new(&format!(
+            "{label}/{}",
+            entry.relative_path.as_str()
+        )));
+        if target.matches(&labeled) {
+            return true;
+        }
+    }
+    false
+}
+
+fn should_skip_delete_v2(
+    entry: &DeleteEntryV2,
+    targets: &[TargetPrefix],
+    roots: &HashMap<DeleteRootId, ValidatedRootV2>,
+    completed_set: &HashSet<ReconcileEntryId>,
+    counters: &mut DeleteApplyCounters,
+    roots_with_skips: &mut HashSet<DeleteRootId>,
+) -> bool {
+    if !targets.is_empty()
+        && !targets
+            .iter()
+            .any(|target| target_matches_v2(target, entry, roots))
+    {
+        counters.skipped_untargeted = counters.skipped_untargeted.saturating_add(1);
+        roots_with_skips.insert(entry.root_id);
+        return true;
+    }
+    match entry.action {
+        DeleteActionV2::SkipExcluded => {
+            counters.skipped_excluded = counters.skipped_excluded.saturating_add(1);
+            roots_with_skips.insert(entry.root_id);
+            return true;
+        }
+        DeleteActionV2::SkipPlanError => {
+            counters.skipped_plan_errors = counters.skipped_plan_errors.saturating_add(1);
+            roots_with_skips.insert(entry.root_id);
+            return true;
+        }
+        DeleteActionV2::RecycleFile
+        | DeleteActionV2::PermanentDeleteFile
+        | DeleteActionV2::RecycleDirectory
+        | DeleteActionV2::PermanentDeleteDirectory => {}
+    }
+    if completed_set.contains(&entry.id) {
+        counters.resumed_already_completed = counters.resumed_already_completed.saturating_add(1);
+        return true;
+    }
+    false
 }
 
 fn should_skip_delete(
@@ -329,6 +762,7 @@ fn handle_delete_outcome(
     joined: std::result::Result<DeleteEntryOutcome, tokio::task::JoinError>,
     state: &mut DeleteApplyStateV1,
     completed_set: &mut HashSet<ReconcileEntryId>,
+    failed_roots: &mut HashSet<DeleteRootId>,
     counters: &mut DeleteApplyCounters,
     progress: &mut ReconcileProgressTracker,
     dirty_since_checkpoint: &mut u64,
@@ -362,6 +796,9 @@ fn handle_delete_outcome(
             if cancellation_scope.is_cancelled() {
                 counters.cancelled = true;
                 return;
+            }
+            if let Some(root_id) = outcome.root_id {
+                failed_roots.insert(root_id);
             }
             state.failed.push(ReconcileFailure {
                 entry_id: outcome.entry_id,
@@ -404,7 +841,7 @@ fn prune_empty_subdirectories(root: &DeleteRootPath) -> Result<u64> {
             let Ok(meta) = fs::symlink_metadata(&path) else {
                 continue;
             };
-            if meta.file_type().is_symlink() {
+            if meta.file_type().is_symlink() || is_reparse_point(&meta) {
                 continue;
             }
             if meta.is_dir() {
@@ -413,7 +850,6 @@ fn prune_empty_subdirectories(root: &DeleteRootPath) -> Result<u64> {
             }
         }
     }
-    // Deepest subdirectories first.
     dirs.sort_by_key(|dir| std::cmp::Reverse(dir.components().count()));
     let mut pruned: u64 = 0;
     for dir in dirs {

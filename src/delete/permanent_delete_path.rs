@@ -71,7 +71,10 @@ impl PermanentDeletePath {
         clear_readonly_for_delete(&self.0)?;
         if meta.is_dir() {
             fs::remove_dir_all(&self.0).with_context(|| {
-                format!("failed to permanently remove directory '{}'", self.0.display())
+                format!(
+                    "failed to permanently remove directory '{}'",
+                    self.0.display()
+                )
             })?;
         } else {
             fs::remove_file(&self.0).with_context(|| {
@@ -83,7 +86,7 @@ impl PermanentDeletePath {
 }
 
 #[cfg(windows)]
-fn clear_readonly_for_delete(path: &Path) -> Result<()> {
+pub(crate) fn clear_readonly_for_delete(path: &Path) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_READONLY;
     use windows::Win32::Storage::FileSystem::GetFileAttributesW;
@@ -104,18 +107,23 @@ fn clear_readonly_for_delete(path: &Path) -> Result<()> {
     if (attrs & FILE_ATTRIBUTE_READONLY.0) != 0 {
         let cleared = attrs & !FILE_ATTRIBUTE_READONLY.0;
         // SAFETY: `wide` is a valid null-terminated UTF-16 path.
-        unsafe { SetFileAttributesW(PCWSTR(wide.as_ptr()), windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES(cleared)) }
-            .with_context(|| {
-                format!(
-                    "failed to clear read-only attribute on '{}'",
-                    path.display()
-                )
-            })?;
+        unsafe {
+            SetFileAttributesW(
+                PCWSTR(wide.as_ptr()),
+                windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES(cleared),
+            )
+        }
+        .with_context(|| {
+            format!(
+                "failed to clear read-only attribute on '{}'",
+                path.display()
+            )
+        })?;
     }
     Ok(())
 }
 
 #[cfg(not(windows))]
-fn clear_readonly_for_delete(_path: &Path) -> Result<()> {
+pub(crate) fn clear_readonly_for_delete(_path: &Path) -> Result<()> {
     Ok(())
 }

@@ -1,3 +1,4 @@
+use super::expected_dir_node::is_reparse_point;
 use super::permanent_delete_path::PermanentDeletePath;
 use super::recycle_path::RecyclePath;
 use crate::reconcile::RelativePath;
@@ -5,6 +6,7 @@ use eyre::Context;
 use eyre::Result;
 use eyre::bail;
 use facet::Facet;
+use std::fs;
 use std::ops::Deref;
 use std::path::Path;
 use std::path::PathBuf;
@@ -70,7 +72,19 @@ impl DeleteRootPath {
     /// Returns an error if the directory does not exist, is not a directory, cannot be
     /// canonicalized, or points to a protected system/profile root.
     pub fn canonicalize_and_validate(&self) -> Result<Self> {
-        if !self.0.is_dir() {
+        let meta = fs::symlink_metadata(&self.0).with_context(|| {
+            format!(
+                "delete root '{}' does not exist or cannot be inspected",
+                self.0.display()
+            )
+        })?;
+        if meta.file_type().is_symlink() || is_reparse_point(&meta) {
+            bail!(
+                "refusing to plan or apply deletion on symlink or NTFS reparse point root '{}'",
+                self.0.display()
+            );
+        }
+        if !meta.is_dir() {
             bail!(
                 "delete root '{}' does not exist or is not a directory",
                 self.0.display()
@@ -81,6 +95,45 @@ impl DeleteRootPath {
         })?;
         validate_not_protected_root(&canonical)?;
         Ok(Self(canonical))
+    }
+
+    /// Validate that a root path is not a protected system/profile/drive root even before checking
+    /// whether it still exists on disk (used for idempotent resume of already-removed roots).
+    ///
+    /// # Errors
+    /// Returns an error if the path looks like a filesystem root, drive root, or protected OS root.
+    pub fn validate_path_not_protected(&self) -> Result<()> {
+        validate_not_protected_root(&self.0)
+    }
+
+    /// Reject duplicate or nested/overlapping validated delete roots.
+    ///
+    /// # Errors
+    /// Returns an error if any two roots are identical or one contains the other.
+    pub fn validate_no_overlaps(roots: &[&Self]) -> Result<()> {
+        let normalized: Vec<String> = roots
+            .iter()
+            .map(|root| normalize_for_guard(root.as_path()))
+            .collect();
+        for (i, left) in normalized.iter().enumerate() {
+            for (j, right) in normalized.iter().enumerate().skip(i + 1) {
+                let same = left == right;
+                let left_contains_right = right
+                    .strip_prefix(left.as_str())
+                    .is_some_and(|rest| rest.starts_with('\\'));
+                let right_contains_left = left
+                    .strip_prefix(right.as_str())
+                    .is_some_and(|rest| rest.starts_with('\\'));
+                if same || left_contains_right || right_contains_left {
+                    bail!(
+                        "delete plan contains overlapping or duplicate roots '{}' and '{}'",
+                        roots[i].display(),
+                        roots[j].display()
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Mint a `RecyclePath` capability for `relative` beneath this delete root.
