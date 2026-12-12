@@ -7,7 +7,9 @@ mod elapsed_duration;
 pub mod logging_init;
 pub mod planning;
 pub mod reconcile;
+pub mod terminal;
 pub mod transfer;
+pub mod ui;
 #[cfg(windows)]
 mod windows_startup;
 
@@ -90,7 +92,11 @@ pub fn main() -> eyre::Result<()> {
     if let Some(output) = cli.invoke_early()? {
         return output.emit(cli.global_args.output_format);
     }
-    let cancellation_token = CtrlCHandler::default().install()?;
+    let mut ctrl_c = CtrlCHandler::default();
+    if cli.uses_inline_ui() {
+        ctrl_c.should_eprintln_on_ctrl_c = false;
+    }
+    let cancellation_token = ctrl_c.install()?;
 
     let _stop_after_duration_thread = cli
         .global_args
@@ -98,7 +104,8 @@ pub fn main() -> eyre::Result<()> {
         .start_stop_after_duration_thread(cancellation_token.clone())?;
 
     // Initialize logging
-    logging_init::init_logging(&cli.global_args, cancellation_token.clone())?;
+    let terminal_logging =
+        logging_init::init_logging(&cli.global_args, cancellation_token.clone())?;
 
     // Invoke whatever command was requested and render its output once at the top level
     let requested_output_format = cli.global_args.output_format;
@@ -107,7 +114,7 @@ pub fn main() -> eyre::Result<()> {
     let result: eyre::Result<()> = cancellation_token.with_scope(|scope| {
         let _command_span = tracing::info_span!("command", command = command_name).entered();
         let started = std::time::Instant::now();
-        let output = cli.invoke(scope.clone())?;
+        let output = cli.invoke(terminal_logging.clone(), scope.clone())?;
         let threshold = output.elapsed_duration_warn_threshold;
         let emitted = scope
             .bail_if_cancelled()

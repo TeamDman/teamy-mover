@@ -15,7 +15,10 @@ documentation = "https://github.com/TeamDman/teamy-mover" # "https://docs.rs/cra
 arbitrary = { version = "1.4.1", features = ["derive"] }
 jiff = { version = "1.0.2", features = ["arbitrary"] }
 color-eyre = "0.6.5"
+crossterm = "0.29"
 eyre = "0.6.12"
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
+tracing-error = "0.2.1"
 bytes = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }

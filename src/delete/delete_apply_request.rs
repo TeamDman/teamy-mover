@@ -1,5 +1,7 @@
 use super::delete_action::DeleteAction;
 use super::delete_action_v2::DeleteActionV2;
+use super::delete_apply_live_progress::DeleteApplyLiveProgress;
+use super::delete_apply_phase::DeleteApplyPhase;
 use super::delete_apply_report::DeleteApplyReport;
 use super::delete_apply_state_v1::DeleteApplyStateV1;
 use super::delete_entry::DeleteEntry;
@@ -9,6 +11,7 @@ use super::delete_plan_document::DeletePlanDocument;
 use super::delete_plan_v1::DeletePlanV1;
 use super::delete_plan_v2::DeletePlanV2;
 use super::delete_root_id::DeleteRootId;
+use super::delete_root_live_progress::DeleteRootLiveProgress;
 use super::delete_root_path::DeleteRootPath;
 use super::expected_dir_node::ExpectedDirNode;
 use super::expected_dir_node::is_reparse_point;
@@ -69,6 +72,7 @@ struct DeleteApplyCounters {
 struct DeleteEntryOutcome {
     entry_id: ReconcileEntryId,
     root_id: Option<DeleteRootId>,
+    active_label: String,
     relative_path: RelativePath,
     size_bytes: u64,
     result: Result<()>,
@@ -98,17 +102,55 @@ impl DeleteApplyRequest {
         &self,
         cancellation_scope: &CancellationScope,
     ) -> Result<DeleteApplyReport> {
-        match DeletePlanDocument::load(&self.plan_file)? {
-            DeletePlanDocument::V1(plan) => self.execute_v1_async(plan, cancellation_scope).await,
-            DeletePlanDocument::V2(plan) => self.execute_v2_async(plan, cancellation_scope).await,
+        self.execute_async_with_progress(cancellation_scope, None)
+            .await
+    }
+
+    /// Execute a saved v1 or v2 delete plan asynchronously while streaming real-time progress into
+    /// an optional [`DeleteApplyLiveProgress`] sink for interactive UI rendering.
+    ///
+    /// # Errors
+    /// Returns an error if the plan fails validation, has unacknowledged plan errors, a target
+    /// matches nothing, plan/state IO fails, a root is invalid/protected, or `--fail-fast` triggers.
+    pub async fn execute_async_with_progress(
+        &self,
+        cancellation_scope: &CancellationScope,
+        live_progress: Option<Arc<DeleteApplyLiveProgress>>,
+    ) -> Result<DeleteApplyReport> {
+        if let Some(live) = &live_progress {
+            live.set_phase(DeleteApplyPhase::LoadingPlan);
+        }
+        let doc = {
+            let plan_file = self.plan_file.clone();
+            tokio::task::spawn_blocking(move || DeletePlanDocument::load(&plan_file))
+                .await
+                .map_err(|err| eyre::eyre!("delete plan load task panicked: {err}"))??
+        };
+        match doc {
+            DeletePlanDocument::V1(plan) => {
+                self.execute_v1_async(plan, cancellation_scope, live_progress)
+                    .await
+            }
+            DeletePlanDocument::V2(plan) => {
+                self.execute_v2_async(plan, cancellation_scope, live_progress)
+                    .await
+            }
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "v1 delete apply keeps validation, bounded dispatch, checkpointing, and pruning together"
+    )]
     async fn execute_v1_async(
         &self,
         plan: DeletePlanV1,
         cancellation_scope: &CancellationScope,
+        live_progress: Option<Arc<DeleteApplyLiveProgress>>,
     ) -> Result<DeleteApplyReport> {
+        if let Some(live) = &live_progress {
+            live.set_phase(DeleteApplyPhase::ValidatingRoots);
+        }
         let plan_error_entries = plan
             .entries
             .iter()
@@ -161,6 +203,29 @@ impl DeleteApplyRequest {
         let pending_bytes: u64 = pending_entries.iter().map(|entry| entry.size_bytes).sum();
         let mut progress =
             ReconcileProgressTracker::new("delete-apply", pending_files, pending_bytes);
+        if let Some(live) = &live_progress {
+            let root_label = validated_root
+                .as_path()
+                .file_name()
+                .map_or_else(
+                    || validated_root.display().to_string(),
+                    |name| name.to_string_lossy().into_owned(),
+                );
+            live.configure_plan(
+                plan.mode,
+                pending_files,
+                pending_files,
+                pending_bytes,
+                vec![Arc::new(DeleteRootLiveProgress::new(
+                    None,
+                    root_label,
+                    pending_files,
+                    pending_files,
+                    pending_bytes,
+                ))],
+            );
+            live.set_phase(DeleteApplyPhase::Applying);
+        }
 
         let root = Arc::new(validated_root);
         let concurrency = match plan.mode {
@@ -192,6 +257,7 @@ impl DeleteApplyRequest {
                         &mut failed_roots,
                         &mut counters,
                         &mut progress,
+                        live_progress.as_deref(),
                         &mut dirty_since_checkpoint,
                         self.fail_fast,
                         cancellation_scope,
@@ -219,6 +285,11 @@ impl DeleteApplyRequest {
 
             let worker_root = Arc::clone(&root);
             let worker_scope = cancellation_scope.clone();
+            let worker_live = live_progress.clone();
+            let active_label = entry.relative_path.as_str().to_string();
+            if let Some(live) = &worker_live {
+                live.entry_started(active_label.clone());
+            }
             join_set.spawn(async move {
                 let entry_id = entry.id;
                 let relative_path = entry.relative_path.clone();
@@ -226,7 +297,7 @@ impl DeleteApplyRequest {
                 let action = entry.action;
                 let result = tokio::task::spawn_blocking(move || {
                     worker_scope.bail_if_cancelled()?;
-                    match action {
+                    let outcome = match action {
                         DeleteAction::RecycleFile => {
                             let recycle_path = worker_root.join_recycle(&entry.relative_path);
                             recycle_path.send_to_recycle_bin()
@@ -236,13 +307,21 @@ impl DeleteApplyRequest {
                             perm_path.remove_permanently()
                         }
                         DeleteAction::SkipExcluded | DeleteAction::SkipPlanError => Ok(()),
+                    };
+                    if outcome.is_ok()
+                        && let Some(live) = &worker_live
+                    {
+                        let root_handle = live.root_handle(None);
+                        live.record_deleted_files(root_handle.as_deref(), 1, size_bytes);
                     }
+                    outcome
                 })
                 .await
                 .unwrap_or_else(|join_err| Err(eyre::eyre!("delete worker panicked: {join_err}")));
                 DeleteEntryOutcome {
                     entry_id,
                     root_id: None,
+                    active_label,
                     relative_path,
                     size_bytes,
                     result,
@@ -258,6 +337,7 @@ impl DeleteApplyRequest {
                 &mut failed_roots,
                 &mut counters,
                 &mut progress,
+                live_progress.as_deref(),
                 &mut dirty_since_checkpoint,
                 self.fail_fast,
                 cancellation_scope,
@@ -274,6 +354,9 @@ impl DeleteApplyRequest {
             return Err(err);
         }
 
+        if let Some(live) = &live_progress {
+            live.set_phase(DeleteApplyPhase::PruningEmptyDirs);
+        }
         let empty_dirs_pruned = if self.prune_empty_dirs
             && self.targets.is_empty()
             && !counters.cancelled
@@ -285,6 +368,9 @@ impl DeleteApplyRequest {
         } else {
             0
         };
+        if let Some(live) = &live_progress {
+            live.set_phase(DeleteApplyPhase::Completed);
+        }
 
         Ok(DeleteApplyReport {
             plan_file: self.plan_file.clone(),
@@ -311,7 +397,11 @@ impl DeleteApplyRequest {
         &self,
         plan: DeletePlanV2,
         cancellation_scope: &CancellationScope,
+        live_progress: Option<Arc<DeleteApplyLiveProgress>>,
     ) -> Result<DeleteApplyReport> {
+        if let Some(live) = &live_progress {
+            live.set_phase(DeleteApplyPhase::ValidatingRoots);
+        }
         let plan_error_entries = plan
             .entries
             .iter()
@@ -403,9 +493,51 @@ impl DeleteApplyRequest {
         }
 
         let pending_count = pending_entries.len() as u64;
+        let pending_files: u64 = pending_entries
+            .iter()
+            .map(|entry| entry.file_count.max(1))
+            .sum();
         let pending_bytes: u64 = pending_entries.iter().map(|entry| entry.size_bytes).sum();
         let mut progress =
             ReconcileProgressTracker::new("delete-apply", pending_count, pending_bytes);
+
+        if let Some(live) = &live_progress {
+            let mut per_root_totals: HashMap<DeleteRootId, (u64, u64, u64)> = HashMap::new();
+            for entry in &pending_entries {
+                let totals = per_root_totals.entry(entry.root_id).or_insert((0, 0, 0));
+                totals.0 = totals.0.saturating_add(1);
+                totals.1 = totals.1.saturating_add(entry.file_count.max(1));
+                totals.2 = totals.2.saturating_add(entry.size_bytes);
+            }
+            let root_handles: Vec<Arc<DeleteRootLiveProgress>> = plan
+                .roots
+                .iter()
+                .filter_map(|spec| {
+                    let (entries, files, bytes) = per_root_totals.get(&spec.root_id).copied()?;
+                    let label = spec.label.clone().unwrap_or_else(|| {
+                        spec.root.as_path().file_name().map_or_else(
+                            || spec.root.display().to_string(),
+                            |n| n.to_string_lossy().into_owned(),
+                        )
+                    });
+                    Some(Arc::new(DeleteRootLiveProgress::new(
+                        Some(spec.root_id),
+                        label,
+                        entries,
+                        files,
+                        bytes,
+                    )))
+                })
+                .collect();
+            live.configure_plan(
+                plan.mode,
+                pending_count,
+                pending_files,
+                pending_bytes,
+                root_handles,
+            );
+            live.set_phase(DeleteApplyPhase::Applying);
+        }
 
         let roots_arc: Arc<HashMap<DeleteRootId, Option<DeleteRootPath>>> = Arc::new(
             validated_roots
@@ -442,6 +574,7 @@ impl DeleteApplyRequest {
                         &mut failed_roots,
                         &mut counters,
                         &mut progress,
+                        live_progress.as_deref(),
                         &mut dirty_since_checkpoint,
                         self.fail_fast,
                         cancellation_scope,
@@ -469,11 +602,21 @@ impl DeleteApplyRequest {
 
             let worker_roots = Arc::clone(&roots_arc);
             let worker_scope = cancellation_scope.clone();
+            let worker_live = live_progress.clone();
+            let root_label = validated_roots
+                .get(&entry.root_id)
+                .and_then(|info| info.label.as_deref())
+                .unwrap_or("root");
+            let active_label = format!("{root_label}/{}", entry.relative_path.as_str());
+            if let Some(live) = &worker_live {
+                live.entry_started(active_label.clone());
+            }
             join_set.spawn(async move {
                 let entry_id = entry.id;
                 let root_id = entry.root_id;
                 let relative_path = entry.relative_path.clone();
                 let size_bytes = entry.size_bytes;
+                let file_count = entry.file_count;
                 let result = tokio::task::spawn_blocking(move || {
                     worker_scope.bail_if_cancelled()?;
                     let Some(Some(root_path)) = worker_roots.get(&root_id) else {
@@ -481,9 +624,13 @@ impl DeleteApplyRequest {
                     };
                     execute_delete_entry_v2(
                         root_path,
+                        root_id,
                         &entry.relative_path,
                         entry.action,
+                        file_count,
+                        size_bytes,
                         entry.expected_tree.as_ref(),
+                        worker_live.as_deref(),
                         &worker_scope,
                     )
                 })
@@ -492,6 +639,7 @@ impl DeleteApplyRequest {
                 DeleteEntryOutcome {
                     entry_id,
                     root_id: Some(root_id),
+                    active_label,
                     relative_path,
                     size_bytes,
                     result,
@@ -507,6 +655,7 @@ impl DeleteApplyRequest {
                 &mut failed_roots,
                 &mut counters,
                 &mut progress,
+                live_progress.as_deref(),
                 &mut dirty_since_checkpoint,
                 self.fail_fast,
                 cancellation_scope,
@@ -523,6 +672,9 @@ impl DeleteApplyRequest {
             return Err(err);
         }
 
+        if let Some(live) = &live_progress {
+            live.set_phase(DeleteApplyPhase::PruningEmptyDirs);
+        }
         let mut empty_dirs_pruned: u64 = 0;
         if self.prune_empty_dirs && !counters.cancelled {
             for (root_id, info) in &validated_roots {
@@ -538,6 +690,9 @@ impl DeleteApplyRequest {
                 match fs::remove_dir(root_path.as_path()) {
                     Ok(()) => {
                         empty_dirs_pruned = empty_dirs_pruned.saturating_add(1);
+                        if let Some(live) = &live_progress {
+                            live.record_empty_dir_pruned();
+                        }
                     }
                     Err(err) if err.kind() == io::ErrorKind::NotFound => {}
                     Err(err) => {
@@ -549,6 +704,9 @@ impl DeleteApplyRequest {
                     }
                 }
             }
+        }
+        if let Some(live) = &live_progress {
+            live.set_phase(DeleteApplyPhase::Completed);
         }
 
         Ok(DeleteApplyReport {
@@ -586,26 +744,49 @@ impl DeleteApplyRequest {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "worker dispatch passes explicit entry fields and optional live progress handle without parameter-bag wrappers"
+)]
 fn execute_delete_entry_v2(
     root: &DeleteRootPath,
+    root_id: DeleteRootId,
     relative: &RelativePath,
     action: DeleteActionV2,
+    file_count: u64,
+    size_bytes: u64,
     expected_tree: Option<&ExpectedDirNode>,
+    live_progress: Option<&DeleteApplyLiveProgress>,
     cancellation: &CancellationScope,
 ) -> Result<()> {
     let full_path = root.as_path().join(relative.as_str());
+    let root_handle = live_progress.and_then(|live| live.root_handle(Some(root_id)));
     match action {
         DeleteActionV2::RecycleFile => {
             if !ensure_file_target(&full_path, true)? {
+                if let Some(live) = live_progress {
+                    live.record_deleted_files(root_handle.as_deref(), 1, 0);
+                }
                 return Ok(());
             }
-            RecyclePath::from_root_join(full_path).send_to_recycle_bin()
+            RecyclePath::from_root_join(full_path).send_to_recycle_bin()?;
+            if let Some(live) = live_progress {
+                live.record_deleted_files(root_handle.as_deref(), 1, size_bytes);
+            }
+            Ok(())
         }
         DeleteActionV2::PermanentDeleteFile => {
             if !ensure_file_target(&full_path, false)? {
+                if let Some(live) = live_progress {
+                    live.record_deleted_files(root_handle.as_deref(), 1, 0);
+                }
                 return Ok(());
             }
-            PermanentDeletePath::from_root_join(full_path).remove_permanently()
+            PermanentDeletePath::from_root_join(full_path).remove_permanently()?;
+            if let Some(live) = live_progress {
+                live.record_deleted_files(root_handle.as_deref(), 1, size_bytes);
+            }
+            Ok(())
         }
         DeleteActionV2::RecycleDirectory => {
             let tree = expected_tree.ok_or_else(|| {
@@ -614,10 +795,23 @@ fn execute_delete_entry_v2(
                     full_path.display()
                 )
             })?;
-            if !tree.verify_directory_subset(&full_path, cancellation)? {
+            let exists = tree.verify_directory_subset_with_progress(
+                &full_path,
+                cancellation,
+                &mut |verified| {
+                    if let Some(live) = live_progress {
+                        live.record_verified_files(root_handle.as_deref(), verified);
+                    }
+                },
+            )?;
+            if !exists {
                 return Ok(());
             }
-            RecyclePath::from_root_join(full_path).send_to_recycle_bin()
+            RecyclePath::from_root_join(full_path).send_to_recycle_bin()?;
+            if let Some(live) = live_progress {
+                live.record_deleted_files(root_handle.as_deref(), file_count.max(1), size_bytes);
+            }
+            Ok(())
         }
         DeleteActionV2::PermanentDeleteDirectory => {
             let tree = expected_tree.ok_or_else(|| {
@@ -626,7 +820,20 @@ fn execute_delete_entry_v2(
                     full_path.display()
                 )
             })?;
-            tree.remove_verified_permanently(&full_path, cancellation)
+            tree.remove_verified_permanently_with_progress(
+                &full_path,
+                cancellation,
+                &mut |verified| {
+                    if let Some(live) = live_progress {
+                        live.record_verified_files(root_handle.as_deref(), verified);
+                    }
+                },
+                &mut |files, bytes| {
+                    if let Some(live) = live_progress {
+                        live.record_deleted_files(root_handle.as_deref(), files, bytes);
+                    }
+                },
+            )
         }
         DeleteActionV2::SkipExcluded | DeleteActionV2::SkipPlanError => Ok(()),
     }
@@ -765,6 +972,7 @@ fn handle_delete_outcome(
     failed_roots: &mut HashSet<DeleteRootId>,
     counters: &mut DeleteApplyCounters,
     progress: &mut ReconcileProgressTracker,
+    live_progress: Option<&DeleteApplyLiveProgress>,
     dirty_since_checkpoint: &mut u64,
     fail_fast: bool,
     cancellation_scope: &CancellationScope,
@@ -780,6 +988,10 @@ fn handle_delete_outcome(
         }
     };
 
+    let succeeded = outcome.result.is_ok();
+    if let Some(live) = live_progress {
+        live.entry_finished(&outcome.active_label, outcome.root_id, succeeded);
+    }
     progress.record(outcome.size_bytes);
     match outcome.result {
         Ok(()) => {

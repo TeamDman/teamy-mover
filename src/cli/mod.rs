@@ -12,6 +12,8 @@ use crate::cli::output::CliOutput;
 use crate::cli::plan::PlanArgs;
 use crate::cli::reconcile::ReconcileArgs;
 use crate::cli::transfer::TransferArgs;
+use crate::logging_init::TerminalLoggingHandle;
+use crate::ui::should_use_inline_ui;
 use arbitrary::Arbitrary;
 use eyre::Context;
 use facet::Facet;
@@ -57,10 +59,27 @@ impl Cli {
         }
     }
 
+    /// Return `true` when this invocation will open an interactive inline Ratatui viewport on
+    /// `stderr`, so raw signal-handler `^C` prints should be suppressed.
+    #[must_use]
+    pub fn uses_inline_ui(&self) -> bool {
+        match &self.command {
+            Command::Delete(delete) => match &delete.command {
+                delete::DeleteCommand::Apply(args) => should_use_inline_ui(args.no_ui),
+                delete::DeleteCommand::Plan(_) | delete::DeleteCommand::RecycleBin(_) => false,
+            },
+            Command::Plan(_) | Command::Reconcile(_) | Command::Transfer(_) => false,
+        }
+    }
+
     /// # Errors
     ///
     /// This function will return an error if the tokio runtime cannot be built or if the command fails.
-    pub fn invoke(self, cancellation_scope: CancellationScope) -> eyre::Result<CliOutput> {
+    pub fn invoke(
+        self,
+        terminal_logging: TerminalLoggingHandle,
+        cancellation_scope: CancellationScope,
+    ) -> eyre::Result<CliOutput> {
         let direct_sender = matches!(&self.command, Command::Transfer(transfer)
             if matches!(&transfer.command, transfer::TransferCommand::Send(args)
                 if args.connect_config.is_some() && !args.verify_only));
@@ -76,7 +95,11 @@ impl Cli {
             .enable_all()
             .build()
             .wrap_err("Failed to build tokio runtime")?;
-        runtime.block_on(async move { self.command.invoke(cancellation_scope).await })
+        runtime.block_on(async move {
+            self.command
+                .invoke(&terminal_logging, cancellation_scope)
+                .await
+        })
     }
 }
 
@@ -107,12 +130,16 @@ impl Command {
     /// # Errors
     ///
     /// This function will return an error if the subcommand fails.
-    pub async fn invoke(self, cancellation_scope: CancellationScope) -> eyre::Result<CliOutput> {
+    pub async fn invoke(
+        self,
+        terminal_logging: &TerminalLoggingHandle,
+        cancellation_scope: CancellationScope,
+    ) -> eyre::Result<CliOutput> {
         cancellation_scope.bail_if_cancelled()?;
         match self {
             Command::Plan(args) => args.invoke().await,
             Command::Reconcile(args) => args.invoke(&cancellation_scope).await,
-            Command::Delete(args) => args.invoke(&cancellation_scope).await,
+            Command::Delete(args) => args.invoke(terminal_logging, &cancellation_scope).await,
             Command::Transfer(args) => args.invoke().await,
         }
     }

@@ -2,6 +2,7 @@ use super::apply::DeleteApplyArgs;
 use super::plan::DeletePlanArgs;
 use super::recycle_bin::RecycleBinArgs;
 use crate::cli::output::CliOutput;
+use crate::logging_init::TerminalLoggingHandle;
 use arbitrary::Arbitrary;
 use facet::Facet;
 use figue as args;
@@ -29,10 +30,14 @@ pub enum DeleteCommand {
 impl DeleteArgs {
     /// # Errors
     /// Returns an error if the selected delete subcommand fails.
-    pub async fn invoke(self, cancellation_scope: &CancellationScope) -> eyre::Result<CliOutput> {
+    pub async fn invoke(
+        self,
+        terminal_logging: &TerminalLoggingHandle,
+        cancellation_scope: &CancellationScope,
+    ) -> eyre::Result<CliOutput> {
         match self.command {
             DeleteCommand::Plan(args) => args.invoke(cancellation_scope).await,
-            DeleteCommand::Apply(args) => args.invoke(cancellation_scope).await,
+            DeleteCommand::Apply(args) => args.invoke(terminal_logging, cancellation_scope).await,
             DeleteCommand::RecycleBin(args) => args.invoke(),
         }
     }

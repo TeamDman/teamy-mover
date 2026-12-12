@@ -1,8 +1,11 @@
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 use teamy_cancellation::CancellationToken;
 use teamy_mover::delete::DELETE_PLAN_V2;
 use teamy_mover::delete::DeleteActionV2;
+use teamy_mover::delete::DeleteApplyLiveProgress;
+use teamy_mover::delete::DeleteApplyPhase;
 use teamy_mover::delete::DeleteApplyRequest;
 use teamy_mover::delete::DeleteEntryV2;
 use teamy_mover::delete::DeleteMode;
@@ -569,6 +572,95 @@ fn delete_v2_aborts_on_injected_ntfs_junction_without_traversing_outside_target(
             );
             assert_eq!(fs::read(&precious_file)?, b"precious data");
             assert!(debug_dir.join("ok.o").exists());
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn delete_v2_live_progress_tracks_verified_deleted_files_bytes_and_roots() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("repo").join("target");
+    let debug_dir = root.join("debug");
+    fs::create_dir_all(debug_dir.join("deps")).unwrap();
+    fs::write(debug_dir.join("deps").join("a.rlib"), vec![1_u8; 512]).unwrap();
+    fs::write(debug_dir.join("deps").join("b.rlib"), vec![2_u8; 1024]).unwrap();
+
+    let plan_file = PlanFilePath::from_path(&temp.path().join("progress.plan.json"));
+    let state_file = StateFilePath::from_path(&temp.path().join("progress.state.json"));
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let token = CancellationToken::new();
+    token
+        .with_scope(|scope| -> eyre::Result<()> {
+            let tree = ExpectedDirNode::capture_from_dir(&debug_dir, &scope)?;
+            let plan = DeletePlanV2 {
+                version: DELETE_PLAN_V2,
+                created_at: ReconcileTimestamp::now(),
+                producer: Some("progress-test".to_string()),
+                mode: DeleteMode::Permanent,
+                roots: vec![DeleteRootSpec {
+                    root_id: DeleteRootId::new(1),
+                    root: DeleteRootPath::from_path(&root),
+                    label: Some("progress-repo".to_string()),
+                    remove_root_if_empty: true,
+                    exclude_prefixes: Vec::new(),
+                }],
+                skipped_symlinks: Vec::new(),
+                plan_errors: Vec::new(),
+                summary: DeletePlanSummary {
+                    total_files: 2,
+                    delete_count: 1,
+                    excluded_count: 0,
+                    plan_error_count: 0,
+                    skipped_symlink_count: 0,
+                    total_bytes_to_delete: 1536,
+                },
+                entries: vec![DeleteEntryV2 {
+                    id: ReconcileEntryId::new(1),
+                    root_id: DeleteRootId::new(1),
+                    relative_path: RelativePath::from_relative_path(Path::new("debug")),
+                    action: DeleteActionV2::PermanentDeleteDirectory,
+                    size_bytes: 1536,
+                    file_count: 2,
+                    dir_count: 1,
+                    created_unix_nanos: None,
+                    modified_unix_nanos: None,
+                    expected_tree: Some(tree),
+                }],
+            };
+            plan.save_atomic(&plan_file)?;
+
+            let live = Arc::new(DeleteApplyLiveProgress::new());
+            let request = DeleteApplyRequest {
+                plan_file,
+                state_file,
+                fail_fast: true,
+                targets: Vec::new(),
+                allow_plan_errors: false,
+                prune_empty_dirs: true,
+            };
+            let report = runtime.block_on(
+                request.execute_async_with_progress(&scope, Some(Arc::clone(&live))),
+            )?;
+
+            assert_eq!(report.deleted_this_run, 1);
+            assert_eq!(report.empty_dirs_pruned, 1);
+            assert_eq!(live.phase(), DeleteApplyPhase::Completed);
+            assert_eq!(live.files_verified(), 2);
+            assert_eq!(live.files_deleted(), 2);
+            assert_eq!(live.bytes_deleted(), 1536);
+            assert_eq!(live.completed_entries(), 1);
+            assert_eq!(live.empty_dirs_pruned(), 1);
+            let roots = live.roots();
+            assert_eq!(roots.len(), 1);
+            assert_eq!(roots[0].label, "progress-repo");
+            assert_eq!(roots[0].files_deleted(), 2);
+            assert_eq!(roots[0].bytes_deleted(), 1536);
+            assert!(!root.exists());
             Ok(())
         })
         .unwrap();

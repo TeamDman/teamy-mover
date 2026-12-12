@@ -6,6 +6,8 @@
 
 mod delete_action;
 mod delete_action_v2;
+mod delete_apply_live_progress;
+mod delete_apply_phase;
 mod delete_apply_report;
 mod delete_apply_request;
 mod delete_apply_state_v1;
@@ -19,6 +21,7 @@ mod delete_plan_summary;
 mod delete_plan_v1;
 mod delete_plan_v2;
 mod delete_root_id;
+mod delete_root_live_progress;
 mod delete_root_path;
 mod delete_root_spec;
 mod expected_dir_node;
@@ -31,6 +34,8 @@ mod recycle_path;
 
 pub use delete_action::DeleteAction;
 pub use delete_action_v2::DeleteActionV2;
+pub use delete_apply_live_progress::DeleteApplyLiveProgress;
+pub use delete_apply_phase::DeleteApplyPhase;
 pub use delete_apply_report::DeleteApplyReport;
 pub use delete_apply_request::DeleteApplyRequest;
 pub use delete_apply_state_v1::DELETE_APPLY_STATE_V1;
@@ -48,6 +53,7 @@ pub use delete_plan_v1::DeletePlanV1;
 pub use delete_plan_v2::DELETE_PLAN_V2;
 pub use delete_plan_v2::DeletePlanV2;
 pub use delete_root_id::DeleteRootId;
+pub use delete_root_live_progress::DeleteRootLiveProgress;
 pub use delete_root_path::DeleteRootPath;
 pub use delete_root_spec::DeleteRootSpec;
 pub use expected_dir_node::ExpectedDirNode;

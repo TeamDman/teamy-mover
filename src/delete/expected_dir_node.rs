@@ -82,6 +82,26 @@ impl ExpectedDirNode {
         dir: &Path,
         cancellation: &CancellationScope,
     ) -> Result<bool> {
+        self.verify_directory_subset_with_progress(dir, cancellation, &mut |_| {})
+    }
+
+    /// Verify `actual ⊆ expected` while reporting verified file counts in small batches via
+    /// `on_verified_files` so live progress UIs stay smooth on huge directories.
+    ///
+    /// # Errors
+    /// Returns an error if `dir` is not a real directory, contains an unexpected child or reparse
+    /// point, fails to read, or cancellation is requested.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "iterative expected-children directory verification keeps symlink, subset, and error checks readable in one pass"
+    )]
+    pub fn verify_directory_subset_with_progress(
+        &self,
+        dir: &Path,
+        cancellation: &CancellationScope,
+        on_verified_files: &mut impl FnMut(u64),
+    ) -> Result<bool> {
+        const VERIFY_BATCH: u64 = 64;
         cancellation.bail_if_cancelled()?;
         let meta = match fs::symlink_metadata(dir) {
             Ok(meta) => meta,
@@ -110,6 +130,7 @@ impl ExpectedDirNode {
 
         let mut stack: Vec<(PathBuf, &[String], &[ExpectedSubdir])> =
             vec![(dir.to_path_buf(), &self.files, &self.dirs)];
+        let mut pending_verified: u64 = 0;
 
         while let Some((current_dir, expected_files, expected_dirs)) = stack.pop() {
             cancellation.bail_if_cancelled()?;
@@ -184,8 +205,18 @@ impl ExpectedDirNode {
                         dir.display(),
                         child_path.display()
                     );
+                } else {
+                    pending_verified = pending_verified.saturating_add(1);
+                    if pending_verified >= VERIFY_BATCH {
+                        on_verified_files(pending_verified);
+                        pending_verified = 0;
+                    }
                 }
             }
+        }
+
+        if pending_verified > 0 {
+            on_verified_files(pending_verified);
         }
 
         Ok(true)
@@ -203,11 +234,32 @@ impl ExpectedDirNode {
         dir: &Path,
         cancellation: &CancellationScope,
     ) -> Result<()> {
-        if !self.verify_directory_subset(dir, cancellation)? {
+        self.remove_verified_permanently_with_progress(
+            dir,
+            cancellation,
+            &mut |_| {},
+            &mut |_, _| {},
+        )
+    }
+
+    /// Permanently remove `dir` after verifying `actual ⊆ expected`, reporting verified and
+    /// deleted file/byte progress incrementally.
+    ///
+    /// # Errors
+    /// Returns an error if verification fails, any expected entry cannot be deleted, a concurrent
+    /// unexpected entry leaves a directory non-empty, or cancellation is requested.
+    pub fn remove_verified_permanently_with_progress(
+        &self,
+        dir: &Path,
+        cancellation: &CancellationScope,
+        on_verified_files: &mut impl FnMut(u64),
+        on_deleted_files: &mut impl FnMut(u64, u64),
+    ) -> Result<()> {
+        if !self.verify_directory_subset_with_progress(dir, cancellation, on_verified_files)? {
             return Ok(());
         }
 
-        remove_dir_contents_verified(dir, &self.files, &self.dirs, cancellation)?;
+        remove_dir_contents_verified(dir, &self.files, &self.dirs, cancellation, on_deleted_files)?;
         clear_readonly_for_delete(dir)?;
         match fs::remove_dir(dir) {
             Ok(()) => Ok(()),
@@ -222,11 +274,16 @@ impl ExpectedDirNode {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "bottom-up verified deletion keeps reparse, unexpected-child, readonly, and progress checks inline"
+)]
 fn remove_dir_contents_verified(
     current_dir: &Path,
     expected_files: &[String],
     expected_dirs: &[ExpectedSubdir],
     cancellation: &CancellationScope,
+    on_deleted_files: &mut impl FnMut(u64, u64),
 ) -> Result<()> {
     cancellation.bail_if_cancelled()?;
     let allowed_files: HashSet<String> = expected_files
@@ -292,7 +349,13 @@ fn remove_dir_contents_verified(
                     current_dir.display()
                 );
             };
-            remove_dir_contents_verified(&child_path, &matched.files, &matched.dirs, cancellation)?;
+            remove_dir_contents_verified(
+                &child_path,
+                &matched.files,
+                &matched.dirs,
+                cancellation,
+                on_deleted_files,
+            )?;
             clear_readonly_for_delete(&child_path)?;
             match fs::remove_dir(&child_path) {
                 Ok(()) => {}
@@ -314,10 +377,15 @@ fn remove_dir_contents_verified(
                     current_dir.display()
                 );
             }
+            let file_len = child_meta.len();
             clear_readonly_for_delete(&child_path)?;
             match fs::remove_file(&child_path) {
-                Ok(()) => {}
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Ok(()) => {
+                    on_deleted_files(1, file_len);
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    on_deleted_files(1, 0);
+                }
                 Err(err) => {
                     return Err(err).with_context(|| {
                         format!(

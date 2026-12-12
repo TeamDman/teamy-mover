@@ -1,8 +1,10 @@
 use crate::cli::output::CliOutput;
 use crate::delete::DeleteApplyRequest;
+use crate::logging_init::TerminalLoggingHandle;
 use crate::reconcile::PlanFilePath;
 use crate::reconcile::StateFilePath;
 use crate::reconcile::TargetPrefix;
+use crate::ui::run_delete_apply_with_inline_ui;
 use arbitrary::Arbitrary;
 use facet::Facet;
 use figue as args;
@@ -10,6 +12,10 @@ use teamy_cancellation::CancellationScope;
 
 #[derive(Facet, Arbitrary, Debug, PartialEq)]
 #[facet(rename_all = "kebab-case")]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "CLI command schema exposes independent boolean flags directly"
+)]
 pub struct DeleteApplyArgs {
     /// Path to the versioned delete plan JSON created by `delete plan`.
     #[facet(args::named)]
@@ -34,6 +40,10 @@ pub struct DeleteApplyArgs {
     /// Keep empty subdirectories instead of pruning them after deleting all planned files.
     #[facet(args::named, default)]
     pub keep_empty_dirs: bool,
+
+    /// Disable the inline Ratatui progress UI on stderr and use plain tracing output.
+    #[facet(args::named, default)]
+    pub no_ui: bool,
 }
 
 impl DeleteApplyArgs {
@@ -60,9 +70,16 @@ impl DeleteApplyArgs {
 
     /// # Errors
     /// Returns an error if the plan fails validation, has unacknowledged plan errors, or `--fail-fast` triggers.
-    pub async fn invoke(self, cancellation_scope: &CancellationScope) -> eyre::Result<CliOutput> {
+    pub async fn invoke(
+        self,
+        terminal_logging: &TerminalLoggingHandle,
+        cancellation_scope: &CancellationScope,
+    ) -> eyre::Result<CliOutput> {
+        let no_ui = self.no_ui;
         let request = self.into_request();
-        let report = request.execute_async(cancellation_scope).await?;
+        let report =
+            run_delete_apply_with_inline_ui(request, no_ui, terminal_logging, cancellation_scope)
+                .await?;
         Ok(CliOutput::facet(report, None))
     }
 }
