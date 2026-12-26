@@ -29,6 +29,9 @@ pub struct ServeArgs {
     /// Optional desktop display label shown inside the Android client.
     #[facet(args::named)]
     pub title: Option<String>,
+    /// Optional append-only NDJSON backup ledger file path (defaults inside `--inbox-dir`).
+    #[facet(args::named)]
+    pub ledger_file: Option<String>,
 }
 
 impl ServeArgs {
@@ -44,6 +47,7 @@ impl ServeArgs {
             self.port,
             self.max_upload_mib,
             self.title,
+            self.ledger_file.as_deref().map(Path::new),
         )?;
         run_mobile_http_server(config, cancellation).await?;
         Ok(CliOutput::none(None))

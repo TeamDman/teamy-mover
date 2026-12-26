@@ -3,6 +3,7 @@ use facet::Facet;
 
 /// Server capability summary returned by `GET /v1/info`.
 #[derive(Clone, Debug, Eq, Facet, PartialEq)]
+#[facet(deny_unknown_fields)]
 pub struct MobileInfoResponse {
     /// Wire protocol version (`1`).
     pub version: u32,
@@ -12,4 +13,7 @@ pub struct MobileInfoResponse {
     pub max_upload_bytes: u64,
     /// Configured roots (inbox first, followed by optional read-only shares).
     pub roots: Vec<MobileRootInfo>,
+    /// Indicates that `/v1/backup/*` idempotency and tombstone endpoints are enabled.
+    #[facet(default)]
+    pub backup_enabled: bool,
 }

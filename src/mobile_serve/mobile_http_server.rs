@@ -51,7 +51,7 @@ pub async fn serve_on_listener(
     config: Arc<MobileServerConfig>,
     cancellation: &CancellationScope,
 ) -> eyre::Result<()> {
-    let service = Arc::new(MobileTransferService::new(config));
+    let service = Arc::new(MobileTransferService::open(config)?);
     let slots = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
 
     loop {

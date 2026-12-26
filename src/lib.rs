@@ -1,6 +1,7 @@
 #![deny(clippy::disallowed_methods)]
 #![deny(clippy::disallowed_macros)]
 
+pub mod backup;
 pub mod cli;
 pub mod delete;
 mod elapsed_duration;

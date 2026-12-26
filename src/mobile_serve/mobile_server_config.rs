@@ -4,8 +4,10 @@ use eyre::ensure;
 use std::fs;
 use std::io::Read;
 use std::path::Path;
+use std::path::PathBuf;
 
 const MAX_TOKEN_FILE_BYTES: u64 = 128;
+const DEFAULT_LEDGER_FILENAME: &str = ".teamy-mover-backup-ledger.ndjson";
 
 /// Validated runtime configuration for `teamy-mover serve`.
 #[derive(Clone)]
@@ -15,6 +17,7 @@ pub struct MobileServerConfig {
     max_upload_bytes: u64,
     token: [u8; 64],
     roots: Vec<MobileShareRoot>,
+    ledger_path: PathBuf,
 }
 
 impl std::fmt::Debug for MobileServerConfig {
@@ -25,12 +28,13 @@ impl std::fmt::Debug for MobileServerConfig {
             .field("max_upload_bytes", &self.max_upload_bytes)
             .field("token", &"<redacted>")
             .field("roots", &self.roots)
+            .field("ledger_path", &self.ledger_path)
             .finish()
     }
 }
 
 impl MobileServerConfig {
-    /// Load and validate the bearer token file, inbox root, optional read-only roots, and limits.
+    /// Load and validate the bearer token file, inbox root, optional read-only roots, limits, and ledger path.
     ///
     /// # Errors
     /// Returns an error if the token file is invalid, any root is invalid, or limits are zero.
@@ -41,6 +45,7 @@ impl MobileServerConfig {
         port: u16,
         max_upload_mib: u64,
         title: Option<String>,
+        ledger_file: Option<&Path>,
     ) -> eyre::Result<Self> {
         ensure!(port != 0, "port must be between 1 and 65535");
         ensure!(
@@ -78,12 +83,18 @@ impl MobileServerConfig {
             roots.push(root);
         }
 
+        let ledger_path = ledger_file.map_or_else(
+            || roots[0].path().join(DEFAULT_LEDGER_FILENAME),
+            Path::to_path_buf,
+        );
+
         Ok(Self {
             title,
             port,
             max_upload_bytes,
             token,
             roots,
+            ledger_path,
         })
     }
 
@@ -102,13 +113,28 @@ impl MobileServerConfig {
             !roots.is_empty() && roots[0].is_writable(),
             "first root must be a writable inbox"
         );
+        let ledger_path = roots[0].path().join(DEFAULT_LEDGER_FILENAME);
         Ok(Self {
             title,
             port,
             max_upload_bytes,
             token,
             roots,
+            ledger_path,
         })
+    }
+
+    /// Override the backup ledger file path (primarily for tests or custom deployment paths).
+    #[must_use]
+    pub fn with_ledger_path(mut self, ledger_path: PathBuf) -> Self {
+        self.ledger_path = ledger_path;
+        self
+    }
+
+    /// Path to the append-only backup ledger NDJSON file.
+    #[must_use]
+    pub fn ledger_path(&self) -> &Path {
+        &self.ledger_path
     }
 
     /// Desktop display title.

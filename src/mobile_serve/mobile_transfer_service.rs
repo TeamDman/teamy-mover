@@ -1,11 +1,24 @@
+use super::MobileBackupCheckRequest;
+use super::MobileBackupCheckResponse;
+use super::MobileBackupCheckResult;
+use super::MobileCreateTombstoneRequest;
 use super::MobileDirEntry;
 use super::MobileInfoResponse;
 use super::MobileListResponse;
 use super::MobileResponseBody;
+use super::MobileReviveRequest;
 use super::MobileServerConfig;
+use super::MobileTombstoneListResponse;
 use super::MobileUploadResponse;
+use super::MobileUploadTombstonedResponse;
 use super::mobile_share_root::is_symlink_or_reparse;
 use super::mobile_share_root::validate_upload_filename;
+use crate::backup::BackupCheckVerdict;
+use crate::backup::BackupLedgerStore;
+use crate::backup::FileHashBundle;
+use crate::backup::FileStreamHasher;
+use crate::backup::NtfsFileIdentity;
+use crate::backup::normalize_sha256;
 use bytes::Bytes;
 use http_body_util::BodyExt;
 use hyper::Method;
@@ -19,13 +32,12 @@ use hyper::header::CONTENT_DISPOSITION;
 use hyper::header::CONTENT_LENGTH;
 use hyper::header::CONTENT_TYPE;
 use hyper::header::X_CONTENT_TYPE_OPTIONS;
-use sha2::Digest;
-use sha2::Sha256;
 use std::fs;
 use std::io::Read;
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -37,24 +49,34 @@ use tokio::time::timeout;
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const STREAM_CHANNEL_DEPTH: usize = 4;
 const MAX_LIST_ENTRIES: usize = 2048;
+const MAX_BACKUP_CHECK_ITEMS: usize = 512;
+const MAX_BACKUP_JSON_BYTES: usize = 1024 * 1024;
+const MAX_CONTROL_JSON_BYTES: usize = 64 * 1024;
 const UPLOAD_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const HEADER_CONTENT_SHA256: &str = "x-content-sha256";
+const HEADER_MEDIA_PAYLOAD_SHA256: &str = "x-media-payload-sha256";
+const HEADER_DEVICE_ID: &str = "x-device-id";
 
-/// Request handler for the authenticated loopback mobile transfer API (`v1`).
+/// Request handler for the authenticated loopback mobile transfer and backup API (`v1`).
 #[derive(Debug)]
 pub struct MobileTransferService {
     config: Arc<MobileServerConfig>,
+    ledger: Arc<Mutex<BackupLedgerStore>>,
     staging_seq: AtomicU64,
 }
 
 impl MobileTransferService {
-    /// Construct a new transfer service from validated server configuration.
-    #[must_use]
-    pub fn new(config: Arc<MobileServerConfig>) -> Self {
-        Self {
+    /// Construct a new transfer service, opening and validating the configured backup ledger.
+    ///
+    /// # Errors
+    /// Returns an error if the configured backup ledger cannot be opened or fails schema checks.
+    pub fn open(config: Arc<MobileServerConfig>) -> eyre::Result<Self> {
+        let ledger = BackupLedgerStore::open(config.ledger_path())?;
+        Ok(Self {
             config,
+            ledger: Arc::new(Mutex::new(ledger)),
             staging_seq: AtomicU64::new(1),
-        }
+        })
     }
 
     /// Dispatch one HTTP/1.1 request.
@@ -74,6 +96,10 @@ impl MobileTransferService {
             (Method::GET, "/v1/list") => self.handle_list(&query).await,
             (Method::GET, "/v1/download") => self.handle_download(&query).await,
             (Method::POST, "/v1/upload") => self.handle_upload(request, &query).await,
+            (Method::POST, "/v1/backup/check") => self.handle_backup_check(request).await,
+            (Method::GET, "/v1/backup/tombstones") => self.handle_list_tombstones(&query).await,
+            (Method::POST, "/v1/backup/tombstones") => self.handle_create_tombstone(request).await,
+            (Method::POST, "/v1/backup/revive") => self.handle_revive_tombstone(request).await,
             (Method::GET | Method::POST, _) => error_response(StatusCode::NOT_FOUND, "not found"),
             _ => error_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed"),
         }
@@ -101,6 +127,7 @@ impl MobileTransferService {
                 .iter()
                 .map(super::MobileShareRoot::info)
                 .collect(),
+            backup_enabled: true,
         };
         json_response(StatusCode::OK, &payload)
     }
@@ -189,6 +216,10 @@ impl MobileTransferService {
         })
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Upload validation, pre-stream tombstone gate, streaming hash, post-stream gate, and publish belong in one sequential handler"
+    )]
     async fn handle_upload(
         &self,
         request: Request<Incoming>,
@@ -204,10 +235,17 @@ impl MobileTransferService {
             return error_response(StatusCode::BAD_REQUEST, "invalid upload filename");
         };
 
-        let expected_sha256 = match parse_expected_sha256(request.headers()) {
+        let expected_sha256 = match parse_sha256_header(request.headers(), HEADER_CONTENT_SHA256) {
             Ok(value) => value,
             Err(msg) => return error_response(StatusCode::BAD_REQUEST, msg),
         };
+        let expected_media_hash =
+            match parse_sha256_header(request.headers(), HEADER_MEDIA_PAYLOAD_SHA256) {
+                Ok(value) => value,
+                Err(msg) => return error_response(StatusCode::BAD_REQUEST, msg),
+            };
+        let device_id = parse_device_id(request.headers());
+
         let max_bytes = self.config.max_upload_bytes();
         if let Some(len_header) = request.headers().get(CONTENT_LENGTH) {
             let Ok(len_str) = len_header.to_str() else {
@@ -221,6 +259,23 @@ impl MobileTransferService {
                     StatusCode::PAYLOAD_TOO_LARGE,
                     "upload exceeds configured limit",
                 );
+            }
+        }
+
+        // Fast pre-stream tombstone refusal when the client sends content or media digests.
+        if expected_sha256.is_some() || expected_media_hash.is_some() {
+            let ledger = Arc::clone(&self.ledger);
+            let pre_file = expected_sha256.clone();
+            let pre_media = expected_media_hash.clone();
+            let pre_tombstone = spawn_blocking(move || {
+                let guard = ledger.lock().ok()?;
+                guard
+                    .active_tombstone_for(pre_file.as_deref(), pre_media.as_deref())
+                    .cloned()
+            })
+            .await;
+            if let Ok(Some(tombstone)) = pre_tombstone {
+                return tombstoned_conflict_response(tombstone);
             }
         }
 
@@ -246,9 +301,8 @@ impl MobileTransferService {
             );
         };
 
-        let stream_outcome = stream_upload_to_file(request.into_body(), file, max_bytes).await;
-        let (written_bytes, actual_sha256) = match stream_outcome {
-            Ok(pair) => pair,
+        let bundle = match stream_upload_to_file(request.into_body(), file, max_bytes).await {
+            Ok(bundle) => bundle,
             Err((status, msg)) => {
                 let _ = fs::remove_file(&staging_path);
                 return error_response(status, &msg);
@@ -256,7 +310,7 @@ impl MobileTransferService {
         };
 
         if let Some(expected) = expected_sha256
-            && actual_sha256 != expected
+            && bundle.file_sha256 != expected
         {
             let _ = fs::remove_file(&staging_path);
             return error_response(
@@ -264,26 +318,81 @@ impl MobileTransferService {
                 "sha256 digest mismatch between client header and received stream",
             );
         }
+        if let Some(expected_media) = expected_media_hash
+            && bundle.media_payload_hash != expected_media
+        {
+            let _ = fs::remove_file(&staging_path);
+            return error_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "media payload digest mismatch between client header and received stream",
+            );
+        }
 
-        let publish_staging = staging_path.clone();
-        let publish_result = spawn_blocking(move || {
-            publish_without_clobber(&inbox_dir, &publish_staging, &clean_name)
+        // Authoritative post-stream tombstone check (catches uploads without digest headers).
+        let ledger = Arc::clone(&self.ledger);
+        let check_file_sha = bundle.file_sha256.clone();
+        let check_media_sha = bundle.media_payload_hash.clone();
+        let post_tombstone = spawn_blocking(move || {
+            let guard = ledger.lock().ok()?;
+            guard
+                .active_tombstone_for(Some(&check_file_sha), Some(&check_media_sha))
+                .cloned()
         })
         .await;
+        if let Ok(Some(tombstone)) = post_tombstone {
+            let _ = fs::remove_file(&staging_path);
+            return tombstoned_conflict_response(tombstone);
+        }
+
+        let publish_staging = staging_path.clone();
+        let ledger_for_record = Arc::clone(&self.ledger);
+        let record_bundle = bundle.clone();
+        let publish_result = spawn_blocking(move || -> Result<String, String> {
+            let saved_name = publish_without_clobber(&inbox_dir, &publish_staging, &clean_name)?;
+            let final_path = inbox_dir.join(&saved_name);
+            let ntfs = NtfsFileIdentity::read_from_path(&final_path);
+            let modified_ms = fs::metadata(&final_path)
+                .ok()
+                .and_then(|meta| meta.modified().ok())
+                .and_then(|ts| ts.duration_since(UNIX_EPOCH).ok())
+                .and_then(|dur| i64::try_from(dur.as_millis()).ok());
+            if let Ok(mut guard) = ledger_for_record.lock()
+                && let Err(err) = guard.record_present(
+                    &record_bundle.file_sha256,
+                    &record_bundle.media_payload_hash,
+                    record_bundle.size_bytes,
+                    &final_path.display().to_string(),
+                    ntfs,
+                    modified_ms,
+                    &device_id,
+                )
+            {
+                tracing::warn!(
+                    saved_name = %saved_name,
+                    %err,
+                    "Published upload but failed recording Present event in backup ledger"
+                );
+            }
+            Ok(saved_name)
+        })
+        .await;
+
         match publish_result {
             Ok(Ok(saved_name)) => {
                 tracing::info!(
                     saved_name = %saved_name,
-                    bytes = written_bytes,
-                    sha256 = %actual_sha256,
+                    bytes = bundle.size_bytes,
+                    sha256 = %bundle.file_sha256,
+                    media_payload_hash = %bundle.media_payload_hash,
                     "Published mobile upload to desktop inbox"
                 );
                 json_response(
                     StatusCode::CREATED,
                     &MobileUploadResponse {
                         saved_name,
-                        bytes: written_bytes,
-                        sha256: actual_sha256,
+                        bytes: bundle.size_bytes,
+                        sha256: bundle.file_sha256,
+                        media_payload_hash: Some(bundle.media_payload_hash),
                     },
                 )
             }
@@ -297,14 +406,334 @@ impl MobileTransferService {
             }
         }
     }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Batch check validation and verdict mapping are one self-contained endpoint procedure"
+    )]
+    async fn handle_backup_check(
+        &self,
+        request: Request<Incoming>,
+    ) -> Response<MobileResponseBody> {
+        let body = match collect_json_body(request.into_body(), MAX_BACKUP_JSON_BYTES).await {
+            Ok(bytes) => bytes,
+            Err((status, msg)) => return error_response(status, &msg),
+        };
+        let payload: MobileBackupCheckRequest = match facet_json::from_slice(&body) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    &format!("invalid backup check payload: {err}"),
+                );
+            }
+        };
+        if payload.version != 1 {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "unsupported backup check protocol version",
+            );
+        }
+        if payload.items.len() > MAX_BACKUP_CHECK_ITEMS {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "backup check batch exceeds maximum of 512 items",
+            );
+        }
+
+        let mut normalized_items = Vec::with_capacity(payload.items.len());
+        for item in payload.items {
+            if item.client_id.trim().is_empty() || item.client_id.len() > 256 {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "each check item requires a non-empty client_id (<= 256 bytes)",
+                );
+            }
+            let file_sha = match item.file_sha256.as_deref() {
+                Some(raw) if !raw.trim().is_empty() => match normalize_sha256(raw, "file_sha256") {
+                    Ok(valid) => Some(valid),
+                    Err(err) => return error_response(StatusCode::BAD_REQUEST, &err.to_string()),
+                },
+                _ => None,
+            };
+            let media_sha = match item.media_payload_hash.as_deref() {
+                Some(raw) if !raw.trim().is_empty() => {
+                    match normalize_sha256(raw, "media_payload_hash") {
+                        Ok(valid) => Some(valid),
+                        Err(err) => {
+                            return error_response(StatusCode::BAD_REQUEST, &err.to_string());
+                        }
+                    }
+                }
+                _ => None,
+            };
+            if file_sha.is_none() && media_sha.is_none() {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "each check item requires file_sha256 or media_payload_hash",
+                );
+            }
+            normalized_items.push((item.client_id, file_sha, media_sha));
+        }
+
+        let ledger = Arc::clone(&self.ledger);
+        let result = spawn_blocking(move || -> Result<MobileBackupCheckResponse, String> {
+            let guard = ledger
+                .lock()
+                .map_err(|_poison| "backup ledger lock poisoned".to_owned())?;
+            let mut results = Vec::with_capacity(normalized_items.len());
+            for (client_id, file_sha, media_sha) in normalized_items {
+                let verdict = guard.check_item(file_sha.as_deref(), media_sha.as_deref());
+                let entry = match verdict {
+                    BackupCheckVerdict::Present { existing_path } => MobileBackupCheckResult {
+                        client_id,
+                        status: "present".to_owned(),
+                        existing_path: Some(existing_path),
+                        vanished_unrecorded: false,
+                        last_known_path: None,
+                        tombstone_id: None,
+                        tombstone_reason: None,
+                        tombstone_by: None,
+                        tombstone_at_ms: None,
+                    },
+                    BackupCheckVerdict::Tombstoned { tombstone } => MobileBackupCheckResult {
+                        client_id,
+                        status: "tombstoned".to_owned(),
+                        existing_path: None,
+                        vanished_unrecorded: false,
+                        last_known_path: None,
+                        tombstone_id: Some(tombstone.tombstone_id),
+                        tombstone_reason: Some(tombstone.reason),
+                        tombstone_by: Some(tombstone.initiated_by),
+                        tombstone_at_ms: Some(tombstone.created_at_unix_ms),
+                    },
+                    BackupCheckVerdict::Missing {
+                        vanished_unrecorded,
+                        last_known_path,
+                    } => MobileBackupCheckResult {
+                        client_id,
+                        status: "missing".to_owned(),
+                        existing_path: None,
+                        vanished_unrecorded,
+                        last_known_path,
+                        tombstone_id: None,
+                        tombstone_reason: None,
+                        tombstone_by: None,
+                        tombstone_at_ms: None,
+                    },
+                };
+                results.push(entry);
+            }
+            Ok(MobileBackupCheckResponse {
+                version: 1,
+                results,
+            })
+        })
+        .await;
+
+        match result {
+            Ok(Ok(response)) => json_response(StatusCode::OK, &response),
+            Ok(Err(msg)) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &msg),
+            Err(_) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "backup check panicked"),
+        }
+    }
+
+    async fn handle_list_tombstones(&self, query: &str) -> Response<MobileResponseBody> {
+        let Ok(params) = parse_query(query) else {
+            return error_response(StatusCode::BAD_REQUEST, "invalid query encoding");
+        };
+        let since_ms = match query_param(&params, "since") {
+            Some(raw) if !raw.trim().is_empty() => match raw.trim().parse::<i64>() {
+                Ok(parsed) => parsed,
+                Err(_) => {
+                    return error_response(
+                        StatusCode::BAD_REQUEST,
+                        "since query parameter must be an integer Unix millisecond timestamp",
+                    );
+                }
+            },
+            _ => 0,
+        };
+
+        let ledger = Arc::clone(&self.ledger);
+        let result = spawn_blocking(move || -> Result<MobileTombstoneListResponse, String> {
+            let guard = ledger
+                .lock()
+                .map_err(|_poison| "backup ledger lock poisoned".to_owned())?;
+            let tombstones = guard.active_tombstones_since(since_ms);
+            let cursor_ms = tombstones
+                .last()
+                .map_or(since_ms, |rec| rec.created_at_unix_ms);
+            Ok(MobileTombstoneListResponse {
+                version: 1,
+                cursor_ms,
+                tombstones,
+            })
+        })
+        .await;
+
+        match result {
+            Ok(Ok(response)) => json_response(StatusCode::OK, &response),
+            Ok(Err(msg)) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &msg),
+            Err(_) => error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "tombstone listing panicked",
+            ),
+        }
+    }
+
+    async fn handle_create_tombstone(
+        &self,
+        request: Request<Incoming>,
+    ) -> Response<MobileResponseBody> {
+        let body = match collect_json_body(request.into_body(), MAX_CONTROL_JSON_BYTES).await {
+            Ok(bytes) => bytes,
+            Err((status, msg)) => return error_response(status, &msg),
+        };
+        let payload: MobileCreateTombstoneRequest = match facet_json::from_slice(&body) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    &format!("invalid tombstone payload: {err}"),
+                );
+            }
+        };
+        if payload.version != 1 {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "unsupported tombstone protocol version",
+            );
+        }
+
+        let ledger = Arc::clone(&self.ledger);
+        let result = spawn_blocking(move || {
+            let mut guard = ledger.lock().map_err(|_poison| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "ledger lock poisoned".to_owned(),
+                )
+            })?;
+            guard
+                .record_tombstone(
+                    payload.file_sha256.as_deref(),
+                    &payload.media_payload_hash,
+                    &payload.initiated_by,
+                    payload.scope,
+                    &payload.reason,
+                )
+                .map_err(|err| (StatusCode::BAD_REQUEST, err.to_string()))
+        })
+        .await;
+
+        match result {
+            Ok(Ok(record)) => json_response(StatusCode::CREATED, &record),
+            Ok(Err((status, msg))) => error_response(status, &msg),
+            Err(_) => error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "tombstone creation panicked",
+            ),
+        }
+    }
+
+    async fn handle_revive_tombstone(
+        &self,
+        request: Request<Incoming>,
+    ) -> Response<MobileResponseBody> {
+        let body = match collect_json_body(request.into_body(), MAX_CONTROL_JSON_BYTES).await {
+            Ok(bytes) => bytes,
+            Err((status, msg)) => return error_response(status, &msg),
+        };
+        let payload: MobileReviveRequest = match facet_json::from_slice(&body) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    &format!("invalid revive payload: {err}"),
+                );
+            }
+        };
+        if payload.version != 1 {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "unsupported revive protocol version",
+            );
+        }
+
+        let ledger = Arc::clone(&self.ledger);
+        let result = spawn_blocking(move || {
+            let mut guard = ledger.lock().map_err(|_poison| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "ledger lock poisoned".to_owned(),
+                )
+            })?;
+            guard
+                .record_revive(
+                    &payload.tombstone_id,
+                    &payload.initiated_by,
+                    &payload.reason,
+                )
+                .map_err(|err| {
+                    let msg = err.to_string();
+                    let status = if msg.contains("unknown tombstone_id") {
+                        StatusCode::NOT_FOUND
+                    } else {
+                        StatusCode::BAD_REQUEST
+                    };
+                    (status, msg)
+                })
+        })
+        .await;
+
+        match result {
+            Ok(Ok(record)) => json_response(StatusCode::OK, &record),
+            Ok(Err((status, msg))) => error_response(status, &msg),
+            Err(_) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "revive panicked"),
+        }
+    }
+}
+
+async fn collect_json_body(
+    mut body: Incoming,
+    max_bytes: usize,
+) -> Result<Vec<u8>, (StatusCode, String)> {
+    let mut out = Vec::new();
+    loop {
+        let Ok(frame_opt) = timeout(UPLOAD_CHUNK_IDLE_TIMEOUT, body.frame()).await else {
+            return Err((
+                StatusCode::REQUEST_TIMEOUT,
+                "request body timed out".to_owned(),
+            ));
+        };
+        let Some(frame_res) = frame_opt else {
+            break;
+        };
+        let frame = frame_res.map_err(|_err| {
+            (
+                StatusCode::BAD_REQUEST,
+                "error reading request body".to_owned(),
+            )
+        })?;
+        if let Ok(chunk) = frame.into_data() {
+            if out.len().saturating_add(chunk.len()) > max_bytes {
+                return Err((
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "JSON request body exceeds maximum size".to_owned(),
+                ));
+            }
+            out.extend_from_slice(&chunk);
+        }
+    }
+    Ok(out)
 }
 
 async fn stream_upload_to_file(
     mut body: Incoming,
     mut file: fs::File,
     max_bytes: u64,
-) -> Result<(u64, String), (StatusCode, String)> {
-    let mut hasher = Sha256::new();
+) -> Result<FileHashBundle, (StatusCode, String)> {
+    let mut hasher = FileStreamHasher::new();
     let mut total: u64 = 0;
 
     loop {
@@ -375,8 +804,24 @@ async fn stream_upload_to_file(
         )
     })?;
 
-    let digest = format!("{:x}", hasher.finalize());
-    Ok((total, digest))
+    Ok(hasher.finish())
+}
+
+fn tombstoned_conflict_response(
+    tombstone: crate::backup::BackupTombstoneRecord,
+) -> Response<MobileResponseBody> {
+    let message = format!(
+        "file was intentionally deleted ({}) by {}; revive tombstone {} to re-upload",
+        tombstone.reason, tombstone.initiated_by, tombstone.tombstone_id
+    );
+    json_response(
+        StatusCode::CONFLICT,
+        &MobileUploadTombstonedResponse {
+            error: message,
+            code: "tombstoned".to_owned(),
+            tombstone,
+        },
+    )
 }
 
 fn publish_without_clobber(
@@ -445,7 +890,7 @@ fn list_directory(
     for item in read_dir {
         let Ok(entry) = item else { continue };
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with(".teamy-mover-upload-") {
+        if name.starts_with(".teamy-mover-upload-") || name.starts_with(".teamy-mover-backup-") {
             continue;
         }
         let Ok(entry_meta) = fs::symlink_metadata(entry.path()) else {
@@ -512,18 +957,41 @@ fn open_file_for_download(
     Ok((file, meta.len(), filename))
 }
 
-fn parse_expected_sha256(headers: &hyper::HeaderMap) -> Result<Option<String>, &'static str> {
-    let Some(value) = headers.get(HEADER_CONTENT_SHA256) else {
+fn parse_sha256_header(
+    headers: &hyper::HeaderMap,
+    header_name: &str,
+) -> Result<Option<String>, &'static str> {
+    let Some(value) = headers.get(header_name) else {
         return Ok(None);
     };
     let text = value
         .to_str()
-        .map_err(|_hdr_err| "invalid x-content-sha256 header")?
+        .map_err(|_hdr_err| "invalid sha256 header encoding")?
         .trim();
     if text.len() != 64 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("x-content-sha256 must be 64 hex characters");
+        return Err("sha256 header must be 64 hex characters");
     }
     Ok(Some(text.to_ascii_lowercase()))
+}
+
+fn parse_device_id(headers: &hyper::HeaderMap) -> String {
+    let Some(raw) = headers
+        .get(HEADER_DEVICE_ID)
+        .and_then(|val| val.to_str().ok())
+    else {
+        return "mobile-upload".to_owned();
+    };
+    let clean: String = raw
+        .trim()
+        .chars()
+        .filter(|ch| ch.is_ascii_graphic() || *ch == ' ')
+        .take(64)
+        .collect();
+    if clean.is_empty() {
+        "mobile-upload".to_owned()
+    } else {
+        clean
+    }
 }
 
 fn sanitize_header_filename(raw: &str) -> String {

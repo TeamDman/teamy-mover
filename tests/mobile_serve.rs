@@ -14,11 +14,23 @@ use std::net::Ipv4Addr;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use teamy_cancellation::CancellationToken;
+use teamy_mover::backup::BackupIndexDirReport;
+use teamy_mover::backup::BackupLedgerStore;
+use teamy_mover::backup::BackupTombstoneRecord;
+use teamy_mover::backup::FileHashBundle;
+use teamy_mover::backup::TombstoneScope;
+use teamy_mover::mobile_serve::MobileBackupCheckItem;
+use teamy_mover::mobile_serve::MobileBackupCheckRequest;
+use teamy_mover::mobile_serve::MobileBackupCheckResponse;
+use teamy_mover::mobile_serve::MobileCreateTombstoneRequest;
 use teamy_mover::mobile_serve::MobileInfoResponse;
 use teamy_mover::mobile_serve::MobileListResponse;
+use teamy_mover::mobile_serve::MobileReviveRequest;
 use teamy_mover::mobile_serve::MobileServerConfig;
 use teamy_mover::mobile_serve::MobileShareRoot;
+use teamy_mover::mobile_serve::MobileTombstoneListResponse;
 use teamy_mover::mobile_serve::MobileUploadResponse;
+use teamy_mover::mobile_serve::MobileUploadTombstonedResponse;
 use teamy_mover::mobile_serve::serve_on_listener;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -263,6 +275,306 @@ async fn mobile_serve_authenticates_uploads_without_clobber_and_downloads() -> e
     .await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(dl_bytes, b"hello from desktop");
+
+    cancel.request_cancel("test complete");
+    server_task.await??;
+    Ok(())
+}
+
+fn build_test_jpeg(app1_payload: Option<&[u8]>) -> Vec<u8> {
+    let mut bytes = vec![0xFF, 0xD8];
+    if let Some(payload) = app1_payload {
+        let len = u16::try_from(payload.len() + 2).expect("segment length fits");
+        bytes.push(0xFF);
+        bytes.push(0xE1);
+        bytes.extend_from_slice(&len.to_be_bytes());
+        bytes.extend_from_slice(payload);
+    }
+    bytes.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x04, 0x00, 0x01]);
+    bytes.extend_from_slice(&[
+        0xFF, 0xDA, 0x00, 0x04, 0x01, 0x00, 0x42, 0xFF, 0x00, 0x99, 0xFF, 0xD9,
+    ]);
+    bytes
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "End-to-end HTTP backup lifecycle test covers seed, batch check, upload, tombstone, conflict, and revive"
+)]
+#[tokio::test]
+async fn mobile_serve_backup_idempotency_tag_lineage_tombstone_and_revive() -> eyre::Result<()> {
+    let tmp = TempDir::new()?;
+    let inbox_dir = tmp.path().join("inbox");
+    let seeded_dir = tmp.path().join("onedrive-camera-roll");
+    let ledger_path = tmp.path().join("backup-ledger.ndjson");
+    std::fs::create_dir_all(&inbox_dir)?;
+    std::fs::create_dir_all(&seeded_dir)?;
+
+    // Seed an already-tagged copy on desktop before starting the server.
+    let phone_jpeg = build_test_jpeg(None);
+    let desktop_tagged_jpeg = build_test_jpeg(Some(
+        b"http://ns.adobe.com/xap/1.0/\0<dc:subject>family</dc:subject>",
+    ));
+    let seeded_photo = seeded_dir.join("IMG_2026.jpg");
+    std::fs::write(&seeded_photo, &desktop_tagged_jpeg)?;
+    let phone_hashes = FileHashBundle::compute_from_bytes(&phone_jpeg);
+    let desktop_hashes = FileHashBundle::compute_from_bytes(&desktop_tagged_jpeg);
+    assert_ne!(phone_hashes.file_sha256, desktop_hashes.file_sha256);
+    assert_eq!(
+        phone_hashes.media_payload_hash,
+        desktop_hashes.media_payload_hash
+    );
+
+    let seed_cancel = CancellationToken::new();
+    {
+        let mut ledger = BackupLedgerStore::open(&ledger_path)?;
+        let report = seed_cancel.with_scope(|scope| {
+            BackupIndexDirReport::execute(&seeded_dir, &mut ledger, "desktop-seed", &scope)
+        })?;
+        assert_eq!(report.files_newly_indexed, 1)
+    };
+
+    let mut token_bytes = [0_u8; 64];
+    token_bytes.copy_from_slice(TEST_TOKEN.as_bytes());
+    let config = MobileServerConfig::new_for_test(
+        "Backup Desktop".to_owned(),
+        0,
+        256 * 1024,
+        token_bytes,
+        vec![MobileShareRoot::open(
+            "inbox".to_owned(),
+            Some("Inbox".to_owned()),
+            &inbox_dir,
+            true,
+        )?],
+    )?
+    .with_ledger_path(ledger_path.clone());
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let addr = listener.local_addr()?;
+    let cancel = CancellationToken::new();
+    let server_cancel = cancel.clone();
+    let server_task = tokio::spawn(async move {
+        server_cancel
+            .with_async_scope(|scope| async move {
+                serve_on_listener(listener, Arc::new(config), &scope).await
+            })
+            .await
+    });
+
+    // 1. /v1/info advertises backup_enabled
+    let (status, bytes) = send_request(
+        addr,
+        Method::GET,
+        "/v1/info",
+        Some(TEST_TOKEN),
+        None,
+        Vec::new(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let info: MobileInfoResponse = facet_json::from_slice(&bytes)?;
+    assert!(info.backup_enabled);
+
+    // 2. Batch check resolves tagged desktop copy as present and new photo as missing
+    let new_photo = build_test_jpeg(Some(b"unique-new"));
+    let mut new_photo_modified = new_photo.clone();
+    // Flip a scan byte so it has a distinct media_payload_hash
+    let scan_idx = new_photo_modified.len() - 4;
+    new_photo_modified[scan_idx] ^= 0x11;
+    let new_hashes = FileHashBundle::compute_from_bytes(&new_photo_modified);
+
+    let check_req = MobileBackupCheckRequest {
+        version: 1,
+        items: vec![
+            MobileBackupCheckItem {
+                client_id: "seeded-1".to_owned(),
+                file_sha256: Some(phone_hashes.file_sha256.clone()),
+                media_payload_hash: Some(phone_hashes.media_payload_hash.clone()),
+                size_bytes: Some(phone_hashes.size_bytes),
+                filename: Some("IMG_2026.jpg".to_owned()),
+            },
+            MobileBackupCheckItem {
+                client_id: "new-2".to_owned(),
+                file_sha256: Some(new_hashes.file_sha256.clone()),
+                media_payload_hash: Some(new_hashes.media_payload_hash.clone()),
+                size_bytes: Some(new_hashes.size_bytes),
+                filename: Some("IMG_2027.jpg".to_owned()),
+            },
+        ],
+    };
+    let (status, bytes) = send_request(
+        addr,
+        Method::POST,
+        "/v1/backup/check",
+        Some(TEST_TOKEN),
+        None,
+        facet_json::to_vec(&check_req)?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let check_resp: MobileBackupCheckResponse = facet_json::from_slice(&bytes)?;
+    assert_eq!(check_resp.results.len(), 2);
+    assert_eq!(check_resp.results[0].status, "present");
+    assert_eq!(check_resp.results[1].status, "missing");
+    assert!(!check_resp.results[1].vanished_unrecorded);
+
+    // 3. Upload new photo -> 201 Created, auto-recorded in ledger -> next check is present
+    let (status, bytes) = send_request(
+        addr,
+        Method::POST,
+        "/v1/upload?name=IMG_2027.jpg",
+        Some(TEST_TOKEN),
+        Some(&new_hashes.file_sha256),
+        new_photo_modified.clone(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let uploaded: MobileUploadResponse = facet_json::from_slice(&bytes)?;
+    assert_eq!(
+        uploaded.media_payload_hash.as_deref(),
+        Some(new_hashes.media_payload_hash.as_str())
+    );
+
+    let single_check = MobileBackupCheckRequest {
+        version: 1,
+        items: vec![MobileBackupCheckItem {
+            client_id: "new-2".to_owned(),
+            file_sha256: Some(new_hashes.file_sha256.clone()),
+            media_payload_hash: Some(new_hashes.media_payload_hash.clone()),
+            size_bytes: Some(new_hashes.size_bytes),
+            filename: Some("IMG_2027.jpg".to_owned()),
+        }],
+    };
+    let (status, bytes) = send_request(
+        addr,
+        Method::POST,
+        "/v1/backup/check",
+        Some(TEST_TOKEN),
+        None,
+        facet_json::to_vec(&single_check)?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let after_upload: MobileBackupCheckResponse = facet_json::from_slice(&bytes)?;
+    assert_eq!(after_upload.results[0].status, "present");
+
+    // 4. Create intentional forget-everywhere tombstone for new photo
+    let tomb_req = MobileCreateTombstoneRequest {
+        version: 1,
+        file_sha256: Some(new_hashes.file_sha256.clone()),
+        media_payload_hash: new_hashes.media_payload_hash.clone(),
+        initiated_by: "desktop-review".to_owned(),
+        scope: TombstoneScope::ForgetEverywhere,
+        reason: "blurry-shot".to_owned(),
+    };
+    let (status, bytes) = send_request(
+        addr,
+        Method::POST,
+        "/v1/backup/tombstones",
+        Some(TEST_TOKEN),
+        None,
+        facet_json::to_vec(&tomb_req)?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let tomb: BackupTombstoneRecord = facet_json::from_slice(&bytes)?;
+    assert_eq!(tomb.reason, "blurry-shot");
+
+    // 5. GET /v1/backup/tombstones returns the active tombstone
+    let (status, bytes) = send_request(
+        addr,
+        Method::GET,
+        "/v1/backup/tombstones?since=0",
+        Some(TEST_TOKEN),
+        None,
+        Vec::new(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let tomb_list: MobileTombstoneListResponse = facet_json::from_slice(&bytes)?;
+    assert_eq!(tomb_list.tombstones.len(), 1);
+    assert_eq!(tomb_list.tombstones[0].tombstone_id, tomb.tombstone_id);
+
+    // 6. Check returns tombstoned; zombie upload fails with 409 Conflict (with AND without digest header)
+    let (status, bytes) = send_request(
+        addr,
+        Method::POST,
+        "/v1/backup/check",
+        Some(TEST_TOKEN),
+        None,
+        facet_json::to_vec(&single_check)?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let tomb_check: MobileBackupCheckResponse = facet_json::from_slice(&bytes)?;
+    assert_eq!(tomb_check.results[0].status, "tombstoned");
+    assert_eq!(
+        tomb_check.results[0].tombstone_id.as_deref(),
+        Some(tomb.tombstone_id.as_str())
+    );
+
+    // Fast pre-stream 409 (with header)
+    let (status, bytes) = send_request(
+        addr,
+        Method::POST,
+        "/v1/upload?name=IMG_2027_zombie1.jpg",
+        Some(TEST_TOKEN),
+        Some(&new_hashes.file_sha256),
+        new_photo_modified.clone(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let conflict: MobileUploadTombstonedResponse = facet_json::from_slice(&bytes)?;
+    assert_eq!(conflict.code, "tombstoned");
+    assert!(!inbox_dir.join("IMG_2027_zombie1.jpg").exists());
+
+    // Authoritative post-stream 409 (without header)
+    let (status, bytes) = send_request(
+        addr,
+        Method::POST,
+        "/v1/upload?name=IMG_2027_zombie2.jpg",
+        Some(TEST_TOKEN),
+        None,
+        new_photo_modified.clone(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let conflict2: MobileUploadTombstonedResponse = facet_json::from_slice(&bytes)?;
+    assert_eq!(conflict2.code, "tombstoned");
+    assert!(!inbox_dir.join("IMG_2027_zombie2.jpg").exists());
+
+    // 7. Revive tombstone -> unblocks upload!
+    let revive_req = MobileReviveRequest {
+        version: 1,
+        tombstone_id: tomb.tombstone_id.clone(),
+        initiated_by: "phone-1".to_owned(),
+        reason: "keep-on-phone".to_owned(),
+    };
+    let (status, bytes) = send_request(
+        addr,
+        Method::POST,
+        "/v1/backup/revive",
+        Some(TEST_TOKEN),
+        None,
+        facet_json::to_vec(&revive_req)?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let revived: BackupTombstoneRecord = facet_json::from_slice(&bytes)?;
+    assert!(revived.revived);
+
+    let (status, _) = send_request(
+        addr,
+        Method::POST,
+        "/v1/upload?name=IMG_2027_revived.jpg",
+        Some(TEST_TOKEN),
+        Some(&new_hashes.file_sha256),
+        new_photo_modified,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    assert!(inbox_dir.join("IMG_2027_revived.jpg").exists());
 
     cancel.request_cancel("test complete");
     server_task.await??;

@@ -184,8 +184,9 @@ pub fn validate_upload_filename(raw: &str) -> eyre::Result<String> {
         "upload filename must not be '.' or '..'"
     );
     ensure!(
-        !trimmed.starts_with(".teamy-mover-upload-"),
-        "upload filename uses reserved staging prefix"
+        !trimmed.starts_with(".teamy-mover-upload-")
+            && !trimmed.starts_with(".teamy-mover-backup-"),
+        "upload filename uses reserved internal prefix"
     );
     ensure!(
         !trimmed.chars().any(|ch| {

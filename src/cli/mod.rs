@@ -1,3 +1,4 @@
+pub mod backup;
 pub mod delete;
 pub mod facet_shape;
 pub mod global_args;
@@ -7,6 +8,7 @@ pub mod reconcile;
 pub mod serve;
 pub mod transfer;
 
+use crate::cli::backup::BackupArgs;
 use crate::cli::delete::DeleteArgs;
 use crate::cli::global_args::GlobalArgs;
 use crate::cli::output::CliOutput;
@@ -57,9 +59,11 @@ impl Cli {
                 transfer::TransferCommand::Receive(args) => args.invoke_early(),
                 transfer::TransferCommand::ValidateManifest(_) => Ok(None),
             },
-            Command::Plan(_) | Command::Reconcile(_) | Command::Delete(_) | Command::Serve(_) => {
-                Ok(None)
-            }
+            Command::Backup(_)
+            | Command::Plan(_)
+            | Command::Reconcile(_)
+            | Command::Delete(_)
+            | Command::Serve(_) => Ok(None),
         }
     }
 
@@ -72,9 +76,11 @@ impl Cli {
                 delete::DeleteCommand::Apply(args) => should_use_inline_ui(args.no_ui),
                 delete::DeleteCommand::Plan(_) | delete::DeleteCommand::RecycleBin(_) => false,
             },
-            Command::Plan(_) | Command::Reconcile(_) | Command::Transfer(_) | Command::Serve(_) => {
-                false
-            }
+            Command::Backup(_)
+            | Command::Plan(_)
+            | Command::Reconcile(_)
+            | Command::Transfer(_)
+            | Command::Serve(_) => false,
         }
     }
 
@@ -123,6 +129,8 @@ pub enum Command {
     Transfer(TransferArgs),
     /// Serve an authenticated loopback inbox and browseable folders for the Android client.
     Serve(ServeArgs),
+    /// Manage the append-only photo/file backup receipt and tombstone ledger.
+    Backup(BackupArgs),
 }
 
 impl Command {
@@ -134,6 +142,7 @@ impl Command {
             Self::Delete(_) => "delete",
             Self::Transfer(_) => "transfer",
             Self::Serve(_) => "serve",
+            Self::Backup(_) => "backup",
         }
     }
     /// # Errors
@@ -151,6 +160,7 @@ impl Command {
             Command::Delete(args) => args.invoke(terminal_logging, &cancellation_scope).await,
             Command::Transfer(args) => args.invoke().await,
             Command::Serve(args) => args.invoke(&cancellation_scope).await,
+            Command::Backup(args) => args.invoke(&cancellation_scope).await,
         }
     }
 }
