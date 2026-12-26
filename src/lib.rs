@@ -3,6 +3,7 @@
 
 pub mod backup;
 pub mod cli;
+pub mod cross_device;
 pub mod delete;
 mod elapsed_duration;
 pub mod logging_init;

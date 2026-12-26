@@ -51,6 +51,7 @@ pub use existing_file_write_mode::ExistingFileWriteMode;
 pub use file_byte_compare_request::FileByteCompareRequest;
 pub use file_byte_compare_request::FileByteCompareResult;
 pub use file_metadata_snapshot::FileMetadataSnapshot;
+pub use file_metadata_snapshot::list_named_streams;
 pub use missing_file_write_mode::MissingFileWriteMode;
 pub use oracle_path::OraclePath;
 pub use plan_file_path::PlanFilePath;
