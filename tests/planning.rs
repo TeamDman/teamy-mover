@@ -27,7 +27,7 @@ impl Fixture {
         let root = parent.join(format!(
             "{}-{}-{}",
             std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default(),
+            jiff::Timestamp::now().as_nanosecond(),
             SEQUENCE.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir(&root).expect("fresh fixture");
