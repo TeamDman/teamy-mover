@@ -5,6 +5,7 @@ pub mod cli;
 pub mod delete;
 mod elapsed_duration;
 pub mod logging_init;
+pub mod mobile_serve;
 pub mod planning;
 pub mod reconcile;
 pub mod terminal;
@@ -22,7 +23,10 @@ fn version() -> String {
     let built_at = option_env!("BUILD_TIMESTAMP_UNIX")
         .and_then(|value| value.parse::<i64>().ok())
         .and_then(|timestamp| Timestamp::from_second(timestamp).ok())
-        .map_or_else(|| "unknown build time".to_string(), |timestamp| timestamp.to_string());
+        .map_or_else(
+            || "unknown build time".to_string(),
+            |timestamp| timestamp.to_string(),
+        );
 
     format!(
         "{} (repo {}, branch {}, rev {}, worktree {}, built {})",

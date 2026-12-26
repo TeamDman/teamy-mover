@@ -4,6 +4,7 @@ pub mod global_args;
 pub mod output;
 pub mod plan;
 pub mod reconcile;
+pub mod serve;
 pub mod transfer;
 
 use crate::cli::delete::DeleteArgs;
@@ -11,6 +12,7 @@ use crate::cli::global_args::GlobalArgs;
 use crate::cli::output::CliOutput;
 use crate::cli::plan::PlanArgs;
 use crate::cli::reconcile::ReconcileArgs;
+use crate::cli::serve::ServeArgs;
 use crate::cli::transfer::TransferArgs;
 use crate::logging_init::TerminalLoggingHandle;
 use crate::ui::should_use_inline_ui;
@@ -55,7 +57,9 @@ impl Cli {
                 transfer::TransferCommand::Receive(args) => args.invoke_early(),
                 transfer::TransferCommand::ValidateManifest(_) => Ok(None),
             },
-            Command::Plan(_) | Command::Reconcile(_) | Command::Delete(_) => Ok(None),
+            Command::Plan(_) | Command::Reconcile(_) | Command::Delete(_) | Command::Serve(_) => {
+                Ok(None)
+            }
         }
     }
 
@@ -68,7 +72,9 @@ impl Cli {
                 delete::DeleteCommand::Apply(args) => should_use_inline_ui(args.no_ui),
                 delete::DeleteCommand::Plan(_) | delete::DeleteCommand::RecycleBin(_) => false,
             },
-            Command::Plan(_) | Command::Reconcile(_) | Command::Transfer(_) => false,
+            Command::Plan(_) | Command::Reconcile(_) | Command::Transfer(_) | Command::Serve(_) => {
+                false
+            }
         }
     }
 
@@ -115,6 +121,8 @@ pub enum Command {
     Delete(DeleteArgs),
     /// Validate or send approved transfer inputs.
     Transfer(TransferArgs),
+    /// Serve an authenticated loopback inbox and browseable folders for the Android client.
+    Serve(ServeArgs),
 }
 
 impl Command {
@@ -125,6 +133,7 @@ impl Command {
             Self::Reconcile(_) => "reconcile",
             Self::Delete(_) => "delete",
             Self::Transfer(_) => "transfer",
+            Self::Serve(_) => "serve",
         }
     }
     /// # Errors
@@ -141,6 +150,7 @@ impl Command {
             Command::Reconcile(args) => args.invoke(&cancellation_scope).await,
             Command::Delete(args) => args.invoke(terminal_logging, &cancellation_scope).await,
             Command::Transfer(args) => args.invoke().await,
+            Command::Serve(args) => args.invoke(&cancellation_scope).await,
         }
     }
 }

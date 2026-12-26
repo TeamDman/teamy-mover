@@ -1,0 +1,1232 @@
+package app.teamy.mover;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Intent;
+import android.content.res.ColorStateList;
+import android.content.res.Configuration;
+import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.RippleDrawable;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.text.Editable;
+import android.text.InputType;
+import android.text.TextUtils;
+import android.text.TextWatcher;
+import android.view.Gravity;
+import android.view.View;
+import android.view.WindowInsets;
+import android.widget.Button;
+import android.widget.CheckBox;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.ProgressBar;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.Toast;
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.ConnectException;
+import java.net.SocketTimeoutException;
+import java.net.UnknownHostException;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
+import javax.net.ssl.SSLException;
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+public final class MainActivity extends Activity {
+    private static final int BG = 0xff10151d;
+    private static final int PANEL = 0xff1b2531;
+    private static final int CARD = 0xff223040;
+    private static final int BAR = 0xff151d28;
+    private static final int DIVIDER = 0xff2b3b4e;
+    private static final int FG = 0xffedf4fc;
+    private static final int MUTED = 0xffa4b5ca;
+    private static final int TEAL = 0xff70e7cf;
+    private static final int GREEN = 0xff86efac;
+    private static final int RED = 0xffffa9b2;
+
+    private static final int REQ_PICK_FILES = 1001;
+    private static final int REQ_PICK_FOLDER = 1002;
+
+    private enum Tab { CONNECT, PHONE, DESKTOP }
+
+    private final ExecutorService browseExec = Executors.newSingleThreadExecutor();
+    private final ExecutorService transferExec = Executors.newSingleThreadExecutor();
+    private final List<LocalDocuments.LocalItem> pendingUploads = new ArrayList<>();
+    private final List<String> transferLog = new ArrayList<>();
+    private final List<String> localDocStack = new ArrayList<>();
+    private final List<String> localLabelStack = new ArrayList<>();
+
+    private ConnectionStore connections;
+    private MoverApi api;
+    private JSONObject serverInfo;
+    private String address = "";
+    private Tab activeTab = Tab.CONNECT;
+
+    // Local phone folder state
+    private Uri localTreeUri;
+    private List<LocalDocuments.LocalItem> localEntries = new ArrayList<>();
+    private String localStatus = "";
+
+    // Remote desktop browser state
+    private String remoteRootId = "inbox";
+    private String remotePath = "";
+    private JSONArray remoteEntries = new JSONArray();
+    private String remoteStatus = "";
+    private boolean remoteLoading;
+
+    // Live transfer bar state
+    private boolean transferBusy;
+    private AtomicBoolean transferCancel = new AtomicBoolean(false);
+    private String transferHeadline = "";
+    private String transferDetail = "";
+    private int transferPercent = -1;
+    private LinearLayout transferBarContainer;
+    private TextView transferTitleView;
+    private TextView transferDetailView;
+    private ProgressBar transferProgressBar;
+    private Button transferCancelButton;
+
+    private LinearLayout rootView;
+    private int generation;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        connections = new ConnectionStore(this);
+        address = connections.address();
+        restoreLocalTree();
+        ingestShareIntent(getIntent());
+
+        String savedToken = connections.token(address);
+        if (!address.isEmpty() && !savedToken.isEmpty()) {
+            autoConnect(address, savedToken);
+        } else {
+            activeTab = Tab.CONNECT;
+            render();
+        }
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        if (ingestShareIntent(intent)) {
+            if (api != null) {
+                activeTab = Tab.PHONE;
+            }
+            render();
+        }
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        render();
+    }
+
+    @Override
+    protected void onDestroy() {
+        generation++;
+        transferCancel.set(true);
+        browseExec.shutdownNow();
+        transferExec.shutdownNow();
+        super.onDestroy();
+    }
+
+    @Override
+    @SuppressWarnings("deprecation")
+    public void onBackPressed() {
+        if (activeTab == Tab.DESKTOP && !remotePath.isEmpty()) {
+            navigateRemoteUp();
+            return;
+        }
+        if (activeTab == Tab.PHONE && localDocStack.size() > 1) {
+            localDocStack.remove(localDocStack.size() - 1);
+            localLabelStack.remove(localLabelStack.size() - 1);
+            loadLocalFolder();
+            return;
+        }
+        super.onBackPressed();
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (resultCode != RESULT_OK || data == null) return;
+        if (requestCode == REQ_PICK_FILES) {
+            int added = 0;
+            ClipData clip = data.getClipData();
+            if (clip != null) {
+                for (int i = 0; i < clip.getItemCount(); i++) {
+                    Uri uri = clip.getItemAt(i).getUri();
+                    if (uri != null) {
+                        pendingUploads.add(LocalDocuments.inspectUri(getContentResolver(), uri));
+                        added++;
+                    }
+                }
+            } else if (data.getData() != null) {
+                pendingUploads.add(LocalDocuments.inspectUri(getContentResolver(), data.getData()));
+                added++;
+            }
+            if (added > 0) {
+                toast("Queued " + added + " file" + (added == 1 ? "" : "s") + " to push.");
+                render();
+            }
+        } else if (requestCode == REQ_PICK_FOLDER) {
+            Uri tree = data.getData();
+            if (tree != null) {
+                int takeFlags = data.getFlags() & Intent.FLAG_GRANT_READ_URI_PERMISSION;
+                try {
+                    getContentResolver().takePersistableUriPermission(tree,
+                            takeFlags == 0 ? Intent.FLAG_GRANT_READ_URI_PERMISSION : takeFlags);
+                } catch (SecurityException ignored) {
+                    // Use session grant if provider declines persistable permission.
+                }
+                connections.saveLocalTreeUri(tree.toString());
+                openLocalTree(tree);
+            }
+        }
+    }
+
+    private boolean ingestShareIntent(Intent intent) {
+        if (intent == null) return false;
+        String action = intent.getAction();
+        int added = 0;
+        if (Intent.ACTION_SEND.equals(action)) {
+            Uri uri = getParcelableExtraUri(intent, Intent.EXTRA_STREAM);
+            if (uri != null) {
+                pendingUploads.add(LocalDocuments.inspectUri(getContentResolver(), uri));
+                added++;
+            }
+        } else if (Intent.ACTION_SEND_MULTIPLE.equals(action)) {
+            List<Uri> uris = getParcelableExtraUris(intent, Intent.EXTRA_STREAM);
+            if (uris != null) {
+                for (Uri uri : uris) {
+                    if (uri != null) {
+                        pendingUploads.add(LocalDocuments.inspectUri(getContentResolver(), uri));
+                        added++;
+                    }
+                }
+            }
+        }
+        if (added > 0) {
+            toast("Received " + added + " shared file" + (added == 1 ? "" : "s") + " for Desktop Inbox.");
+            return true;
+        }
+        return false;
+    }
+
+    @SuppressWarnings("deprecation")
+    private static Uri getParcelableExtraUri(Intent intent, String key) {
+        if (Build.VERSION.SDK_INT >= 33) {
+            return intent.getParcelableExtra(key, Uri.class);
+        }
+        return intent.getParcelableExtra(key);
+    }
+
+    @SuppressWarnings("deprecation")
+    private static List<Uri> getParcelableExtraUris(Intent intent, String key) {
+        if (Build.VERSION.SDK_INT >= 33) {
+            return intent.getParcelableArrayListExtra(key, Uri.class);
+        }
+        return intent.getParcelableArrayListExtra(key);
+    }
+
+    private void restoreLocalTree() {
+        String raw = connections.localTreeUri();
+        if (raw == null || raw.isEmpty()) return;
+        try {
+            Uri tree = Uri.parse(raw);
+            openLocalTree(tree);
+        } catch (Exception ignored) {
+            connections.saveLocalTreeUri("");
+        }
+    }
+
+    private void openLocalTree(Uri tree) {
+        localTreeUri = tree;
+        localDocStack.clear();
+        localLabelStack.clear();
+        try {
+            String rootDocId = LocalDocuments.treeRootDocumentId(tree);
+            localDocStack.add(rootDocId);
+            localLabelStack.add(extractFolderLabel(rootDocId));
+            loadLocalFolder();
+        } catch (Exception ex) {
+            localTreeUri = null;
+            localEntries = new ArrayList<>();
+            localStatus = "Could not open phone folder: " + ex.getMessage();
+            render();
+        }
+    }
+
+    private static String extractFolderLabel(String docId) {
+        if (docId == null || docId.isEmpty()) return "Phone folder";
+        int colon = docId.indexOf(':');
+        String tail = colon >= 0 ? docId.substring(colon + 1) : docId;
+        return tail.isEmpty() ? "Internal storage" : tail;
+    }
+
+    private void loadLocalFolder() {
+        if (localTreeUri == null || localDocStack.isEmpty()) return;
+        final Uri tree = localTreeUri;
+        final String parentDoc = localDocStack.get(localDocStack.size() - 1);
+        localStatus = "Loading phone folder…";
+        render();
+        browseExec.execute(() -> {
+            try {
+                List<LocalDocuments.LocalItem> listed =
+                        LocalDocuments.listTreeChildren(getContentResolver(), tree, parentDoc);
+                runOnUiThread(() -> {
+                    localEntries = listed;
+                    localStatus = listed.size() + " item" + (listed.size() == 1 ? "" : "s");
+                    render();
+                });
+            } catch (Exception ex) {
+                runOnUiThread(() -> {
+                    localEntries = new ArrayList<>();
+                    localStatus = "Phone folder unavailable: " + ex.getMessage();
+                    render();
+                });
+            }
+        });
+    }
+
+    private void autoConnect(String origin, String token) {
+        activeTab = Tab.CONNECT;
+        render();
+        final MoverApi candidate;
+        try {
+            candidate = new MoverApi(origin, token);
+        } catch (IllegalArgumentException ex) {
+            render();
+            return;
+        }
+        final int gen = ++generation;
+        browseExec.execute(() -> {
+            try {
+                JSONObject info = candidate.info();
+                runOnUiThread(() -> {
+                    if (gen != generation) return;
+                    api = candidate;
+                    serverInfo = info;
+                    selectDefaultRemoteRoot();
+                    activeTab = pendingUploads.isEmpty() ? Tab.DESKTOP : Tab.PHONE;
+                    render();
+                    loadRemoteFolder();
+                });
+            } catch (Exception ex) {
+                runOnUiThread(() -> {
+                    if (gen != generation) return;
+                    activeTab = Tab.CONNECT;
+                    renderWithConnectMessage(describeError(ex));
+                });
+            }
+        });
+    }
+
+    private void selectDefaultRemoteRoot() {
+        remoteRootId = "inbox";
+        remotePath = "";
+        if (serverInfo != null) {
+            JSONArray roots = serverInfo.optJSONArray("roots");
+            if (roots != null && roots.length() > 0) {
+                JSONObject first = roots.optJSONObject(0);
+                if (first != null && !first.optString("id").isEmpty()) {
+                    remoteRootId = first.optString("id");
+                }
+            }
+        }
+    }
+
+    private boolean isSplitView() {
+        return api != null && activeTab != Tab.CONNECT
+                && getResources().getConfiguration().screenWidthDp >= 640;
+    }
+
+    private void render() {
+        renderWithConnectMessage("");
+    }
+
+    private void renderWithConnectMessage(String connectError) {
+        rootView = new LinearLayout(this);
+        rootView.setOrientation(LinearLayout.VERTICAL);
+        rootView.setBackgroundColor(BG);
+        rootView.setOnApplyWindowInsetsListener((view, insets) -> {
+            if (Build.VERSION.SDK_INT >= 30) {
+                android.graphics.Insets sys = insets.getInsets(
+                        WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout() | WindowInsets.Type.ime());
+                view.setPadding(sys.left, sys.top, sys.right, sys.bottom);
+            }
+            return insets;
+        });
+        if (Build.VERSION.SDK_INT < 30) rootView.setFitsSystemWindows(true);
+
+        // Top app header bar
+        rootView.addView(buildTopBar(), new LinearLayout.LayoutParams(-1, -2));
+
+        // Live transfer bar (always visible during active transfer)
+        transferBarContainer = buildTransferBar();
+        rootView.addView(transferBarContainer, new LinearLayout.LayoutParams(-1, -2));
+        updateTransferBarViews();
+
+        // Main content area
+        LinearLayout contentHost = new LinearLayout(this);
+        contentHost.setOrientation(LinearLayout.HORIZONTAL);
+        rootView.addView(contentHost, new LinearLayout.LayoutParams(-1, 0, 1));
+
+        if (activeTab == Tab.CONNECT || api == null) {
+            ScrollView scroll = new ScrollView(this);
+            scroll.addView(buildConnectPane(connectError));
+            contentHost.addView(scroll, new LinearLayout.LayoutParams(-1, -1));
+        } else if (isSplitView()) {
+            // FileZilla-style side-by-side split view on wide/landscape screens
+            LinearLayout left = buildPhonePane();
+            contentHost.addView(left, new LinearLayout.LayoutParams(0, -1, 1));
+            View divider = new View(this);
+            divider.setBackgroundColor(DIVIDER);
+            contentHost.addView(divider, new LinearLayout.LayoutParams(dp(1), -1));
+            LinearLayout right = buildDesktopPane();
+            contentHost.addView(right, new LinearLayout.LayoutParams(0, -1, 1));
+        } else if (activeTab == Tab.PHONE) {
+            contentHost.addView(buildPhonePane(), new LinearLayout.LayoutParams(-1, -1));
+        } else {
+            contentHost.addView(buildDesktopPane(), new LinearLayout.LayoutParams(-1, -1));
+        }
+
+        // Thumb-friendly bottom bar (Relay-inspired bottom navigation)
+        rootView.addView(buildBottomBar(), new LinearLayout.LayoutParams(-1, -2));
+        setContentView(rootView);
+    }
+
+    private LinearLayout buildTopBar() {
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setBackgroundColor(BAR);
+        bar.setPadding(dp(14), dp(10), dp(14), dp(10));
+
+        LinearLayout titles = column();
+        String title = serverInfo != null ? serverInfo.optString("title", "Teamy Mover") : "Teamy Mover";
+        TextView heading = label(title, 18, TEAL);
+        heading.setTypeface(null, Typeface.BOLD);
+        heading.setPadding(0, 0, 0, 0);
+        titles.addView(heading);
+
+        String subtitle = api == null
+                ? "Tailscale transfer · Not connected"
+                : (isSplitView() ? "Split View · " : "Connected · ") + api.originString().replace("https://", "");
+        TextView sub = label(subtitle, 12, MUTED);
+        sub.setSingleLine(true);
+        sub.setEllipsize(TextUtils.TruncateAt.END);
+        sub.setPadding(0, dp(2), 0, 0);
+        titles.addView(sub);
+        bar.addView(titles, new LinearLayout.LayoutParams(0, -2, 1));
+
+        if (!pendingUploads.isEmpty()) {
+            TextView badge = label(pendingUploads.size() + " queued", 12, BG);
+            badge.setBackgroundColor(TEAL);
+            badge.setTypeface(null, Typeface.BOLD);
+            badge.setPadding(dp(8), dp(4), dp(8), dp(4));
+            bar.addView(badge);
+        }
+        return bar;
+    }
+
+    private LinearLayout buildTransferBar() {
+        LinearLayout box = column();
+        box.setBackgroundColor(CARD);
+        box.setPadding(dp(14), dp(8), dp(14), dp(8));
+
+        LinearLayout topRow = row();
+        transferTitleView = label("", 13, TEAL);
+        transferTitleView.setTypeface(null, Typeface.BOLD);
+        transferTitleView.setPadding(0, 0, 0, 0);
+        topRow.addView(transferTitleView, new LinearLayout.LayoutParams(0, -2, 1));
+
+        transferCancelButton = compactButton("Cancel", () -> {
+            transferCancel.set(true);
+            toast("Cancelling transfer…");
+        });
+        transferCancelButton.setTextColor(RED);
+        topRow.addView(transferCancelButton);
+        box.addView(topRow);
+
+        transferProgressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        transferProgressBar.setMax(100);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, dp(10));
+        lp.topMargin = dp(4);
+        lp.bottomMargin = dp(4);
+        box.addView(transferProgressBar, lp);
+
+        transferDetailView = label("", 12, MUTED);
+        transferDetailView.setPadding(0, 0, 0, 0);
+        box.addView(transferDetailView);
+        return box;
+    }
+
+    private void updateTransferBarViews() {
+        if (transferBarContainer == null) return;
+        if (!transferBusy) {
+            transferBarContainer.setVisibility(View.GONE);
+            return;
+        }
+        transferBarContainer.setVisibility(View.VISIBLE);
+        transferTitleView.setText(transferHeadline);
+        transferDetailView.setText(transferDetail);
+        if (transferPercent < 0) {
+            transferProgressBar.setIndeterminate(true);
+        } else {
+            transferProgressBar.setIndeterminate(false);
+            transferProgressBar.setProgress(Math.max(0, Math.min(100, transferPercent)));
+        }
+    }
+
+    private LinearLayout buildBottomBar() {
+        LinearLayout wrap = column();
+        View topLine = new View(this);
+        topLine.setBackgroundColor(DIVIDER);
+        wrap.addView(topLine, new LinearLayout.LayoutParams(-1, dp(1)));
+
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setBackgroundColor(BAR);
+        bar.setPadding(dp(6), dp(4), dp(6), dp(4));
+
+        String phoneTitle = pendingUploads.isEmpty() ? "Phone" : "Phone (" + pendingUploads.size() + ")";
+        bar.addView(bottomNavButton(phoneTitle, activeTab == Tab.PHONE && !isSplitView(), api != null, () -> {
+            activeTab = Tab.PHONE;
+            render();
+        }), new LinearLayout.LayoutParams(0, dp(48), 1));
+
+        bar.addView(bottomNavButton(isSplitView() ? "Split View" : "Desktop",
+                activeTab == Tab.DESKTOP || isSplitView(), api != null, () -> {
+            activeTab = Tab.DESKTOP;
+            render();
+            if (remoteEntries.length() == 0 && !remoteLoading) loadRemoteFolder();
+        }), new LinearLayout.LayoutParams(0, dp(48), 1));
+
+        bar.addView(bottomNavButton("Connect", activeTab == Tab.CONNECT, true, () -> {
+            activeTab = Tab.CONNECT;
+            render();
+        }), new LinearLayout.LayoutParams(0, dp(48), 1));
+
+        wrap.addView(bar, new LinearLayout.LayoutParams(-1, -2));
+        return wrap;
+    }
+
+    private Button bottomNavButton(String text, boolean selected, boolean enabled, Runnable click) {
+        Button b = new Button(this, null, android.R.attr.borderlessButtonStyle);
+        b.setText(text);
+        b.setAllCaps(false);
+        b.setTextSize(14);
+        b.setTypeface(null, selected ? Typeface.BOLD : Typeface.NORMAL);
+        b.setTextColor(!enabled ? 0xff5a6a7d : (selected ? TEAL : FG));
+        b.setEnabled(enabled);
+        b.setBackground(new RippleDrawable(
+                ColorStateList.valueOf(0x3370e7cf),
+                selected ? new ColorDrawable(PANEL) : null,
+                new ColorDrawable(0xffffffff)));
+        b.setOnClickListener(v -> click.run());
+        return b;
+    }
+
+    private LinearLayout buildConnectPane(String errorMessage) {
+        LinearLayout form = column();
+        form.setPadding(dp(16), dp(14), dp(16), dp(20));
+
+        if (!pendingUploads.isEmpty()) {
+            LinearLayout banner = card();
+            banner.addView(label("Queued from Share Sheet (" + pendingUploads.size() + "):", 14, TEAL));
+            for (LocalDocuments.LocalItem item : pendingUploads) {
+                banner.addView(label("• " + item.name + " (" + MoverApi.formatBytes(item.size) + ")", 13, FG));
+            }
+            banner.addView(label("Connect below to push straight to your desktop inbox.", 12, MUTED));
+            form.addView(banner, marginBottom(dp(12)));
+        }
+
+        form.addView(label("Tailscale HTTPS address", 14, FG));
+        EditText serverInput = input("https://desktop.example.ts.net:8444", address,
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        form.addView(serverInput);
+
+        form.addView(label("Transfer token (64 hex chars)", 14, FG));
+        String savedToken = connections.token(address);
+        EditText tokenInput = input("64-character token", savedToken,
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        if (Build.VERSION.SDK_INT >= 26) {
+            tokenInput.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        }
+        form.addView(tokenInput);
+
+        CheckBox remember = new CheckBox(this);
+        remember.setText("Remember token in Android Keystore");
+        remember.setTextColor(FG);
+        remember.setChecked(!savedToken.isEmpty());
+        remember.setOnCheckedChangeListener((view, checked) -> {
+            if (!checked) connections.forgetToken();
+        });
+        form.addView(remember);
+
+        serverInput.addTextChangedListener(new TextWatcher() {
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            public void onTextChanged(CharSequence s, int start, int before, int count) {
+                tokenInput.setText("");
+                if (remember.isChecked()) {
+                    remember.setOnCheckedChangeListener(null);
+                    remember.setChecked(false);
+                    remember.setOnCheckedChangeListener((view, checked) -> {
+                        if (!checked) connections.forgetToken();
+                    });
+                }
+            }
+            public void afterTextChanged(Editable s) {}
+        });
+
+        TextView status = label(errorMessage, 13, RED);
+        Button connectBtn = actionButton("Connect to Desktop", TEAL, BG, () -> {});
+        connectBtn.setOnClickListener(v -> {
+            final String origin;
+            final String rawToken = tokenInput.getText().toString().trim();
+            final boolean saveToken = remember.isChecked();
+            final MoverApi candidate;
+            try {
+                origin = MoverApi.validateOrigin(serverInput.getText().toString()).toString();
+                candidate = new MoverApi(origin, rawToken);
+            } catch (IllegalArgumentException ex) {
+                status.setTextColor(RED);
+                status.setText(ex.getMessage());
+                return;
+            }
+            address = origin;
+            connections.saveAddress(origin);
+            connectBtn.setEnabled(false);
+            status.setTextColor(MUTED);
+            status.setText("Connecting over Tailscale…");
+            final int gen = ++generation;
+            browseExec.execute(() -> {
+                try {
+                    JSONObject info = candidate.info();
+                    runOnUiThread(() -> {
+                        if (gen != generation) return;
+                        if (!saveToken) {
+                            connections.forgetToken();
+                        } else if (!connections.saveToken(origin, rawToken)) {
+                            toast("Connected, but token could not be saved in Keystore.");
+                        }
+                        tokenInput.setText("");
+                        api = candidate;
+                        serverInfo = info;
+                        selectDefaultRemoteRoot();
+                        activeTab = pendingUploads.isEmpty() ? Tab.DESKTOP : Tab.PHONE;
+                        render();
+                        loadRemoteFolder();
+                    });
+                } catch (Exception ex) {
+                    runOnUiThread(() -> {
+                        if (gen != generation) return;
+                        connectBtn.setEnabled(true);
+                        status.setTextColor(RED);
+                        status.setText(describeError(ex));
+                    });
+                }
+            });
+        });
+        form.addView(connectBtn, marginTop(dp(8)));
+        form.addView(status);
+
+        form.addView(actionButton("Paste connection string", PANEL, FG, () -> {
+            ClipboardManager cm = getSystemService(ClipboardManager.class);
+            ClipData clip = cm == null ? null : cm.getPrimaryClip();
+            CharSequence pasted = clip == null || clip.getItemCount() != 1 ? null : clip.getItemAt(0).getText();
+            try {
+                String[] parts = MoverApi.parseConnectionString(pasted);
+                serverInput.setText(parts[0]);
+                tokenInput.setText(parts[1]);
+                status.setTextColor(TEAL);
+                status.setText("Filled address & token. Verify the host, then tap Connect.");
+            } catch (IllegalArgumentException ex) {
+                status.setTextColor(RED);
+                status.setText(ex.getMessage());
+            }
+        }), marginTop(dp(4)));
+
+        if (!connections.address().isEmpty()) {
+            form.addView(actionButton("Forget saved connection", PANEL, RED, () -> {
+                connections.forgetConnection();
+                address = "";
+                api = null;
+                serverInfo = null;
+                renderWithConnectMessage("Saved connection removed.");
+            }), marginTop(dp(6)));
+        }
+
+        form.addView(label(
+                "One-paste format:\nteamy-mover:v1 https://<desktop>.<tailnet>.ts.net:8444 <64-hex-token>\n\n"
+                + "Uploads stream with SHA-256 verification and never overwrite existing desktop files. "
+                + "Rotate to landscape for FileZilla-style side-by-side browsing.",
+                12, MUTED), marginTop(dp(12)));
+        return form;
+    }
+
+    private LinearLayout buildPhonePane() {
+        LinearLayout pane = column();
+        pane.setPadding(dp(12), dp(10), dp(12), dp(8));
+
+        LinearLayout header = row();
+        TextView title = label("Phone · Push to Inbox", 15, TEAL);
+        title.setTypeface(null, Typeface.BOLD);
+        header.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
+        header.addView(compactButton("+ Pick files", this::launchFilePicker));
+        header.addView(compactButton("Folder", this::launchFolderPicker));
+        pane.addView(header);
+
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout body = column();
+        scroll.addView(body);
+        pane.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+
+        // Queued / shared files section
+        if (!pendingUploads.isEmpty()) {
+            LinearLayout queueCard = card();
+            LinearLayout qHeader = row();
+            qHeader.addView(label("Send Queue (" + pendingUploads.size() + ")", 14, TEAL),
+                    new LinearLayout.LayoutParams(0, -2, 1));
+            qHeader.addView(compactButton("Clear", () -> {
+                pendingUploads.clear();
+                render();
+            }));
+            queueCard.addView(qHeader);
+
+            for (int i = 0; i < pendingUploads.size(); i++) {
+                final int idx = i;
+                final LocalDocuments.LocalItem item = pendingUploads.get(i);
+                LinearLayout row = row();
+                row.setPadding(0, dp(4), 0, dp(4));
+                TextView info = label(item.name + "\n" + MoverApi.formatBytes(item.size), 13, FG);
+                info.setPadding(0, 0, dp(6), 0);
+                row.addView(info, new LinearLayout.LayoutParams(0, -2, 1));
+                row.addView(compactButton("Push →", () -> pushSingleItem(item, true, idx)));
+                queueCard.addView(row);
+            }
+
+            Button pushAll = actionButton("Push all (" + pendingUploads.size() + ") → Desktop Inbox",
+                    TEAL, BG, this::pushAllQueued);
+            pushAll.setEnabled(!transferBusy);
+            queueCard.addView(pushAll, marginTop(dp(6)));
+            body.addView(queueCard, marginBottom(dp(10)));
+        }
+
+        // Local phone folder browser (FileZilla left pane)
+        LinearLayout folderHeader = row();
+        String curLocalLabel = localLabelStack.isEmpty()
+                ? "No phone folder selected"
+                : TextUtils.join(" / ", localLabelStack);
+        TextView pathLabel = label(curLocalLabel, 13, MUTED);
+        pathLabel.setSingleLine(true);
+        pathLabel.setEllipsize(TextUtils.TruncateAt.START);
+        folderHeader.addView(pathLabel, new LinearLayout.LayoutParams(0, -2, 1));
+        if (localDocStack.size() > 1) {
+            folderHeader.addView(compactButton("↑ Up", () -> {
+                localDocStack.remove(localDocStack.size() - 1);
+                localLabelStack.remove(localLabelStack.size() - 1);
+                loadLocalFolder();
+            }));
+        }
+        if (localTreeUri != null) {
+            folderHeader.addView(compactButton("↻", this::loadLocalFolder));
+        }
+        body.addView(folderHeader);
+
+        if (localTreeUri == null) {
+            LinearLayout empty = card();
+            empty.addView(label("Quick Push or Browse Phone", 14, FG));
+            empty.addView(label(
+                    "• Tap '+ Pick files' to push any file to Desktop Inbox.\n"
+                    + "• Or tap 'Folder' to pick your phone's Downloads folder once for FileZilla-style browsing.\n"
+                    + "• You can also use Android's Share menu → Teamy Mover from any app.",
+                    13, MUTED));
+            body.addView(empty, marginTop(dp(6)));
+        } else {
+            if (!localStatus.isEmpty()) {
+                body.addView(label(localStatus, 12, MUTED));
+            }
+            for (final LocalDocuments.LocalItem item : localEntries) {
+                LinearLayout row = entryRow();
+                String icon = item.isDir ? "📁 " : "📄 ";
+                String meta = item.isDir ? "Folder" : MoverApi.formatBytes(item.size) + " · Tap to push →";
+                TextView tv = label(icon + item.name + "\n" + meta, 13, FG);
+                tv.setPadding(0, 0, 0, 0);
+                row.addView(tv, new LinearLayout.LayoutParams(0, -2, 1));
+                row.setOnClickListener(v -> {
+                    if (item.isDir) {
+                        localDocStack.add(item.documentId);
+                        localLabelStack.add(item.name);
+                        loadLocalFolder();
+                    } else {
+                        confirmAndPushLocalFile(item);
+                    }
+                });
+                body.addView(row, marginBottom(dp(5)));
+            }
+        }
+
+        // Recent transfer receipts
+        if (!transferLog.isEmpty()) {
+            LinearLayout logCard = card();
+            logCard.addView(label("Recent Transfers", 13, TEAL));
+            for (String line : transferLog) {
+                logCard.addView(label(line, 12, line.startsWith("ERR") ? RED : GREEN));
+            }
+            body.addView(logCard, marginTop(dp(10)));
+        }
+
+        return pane;
+    }
+
+    private LinearLayout buildDesktopPane() {
+        LinearLayout pane = column();
+        pane.setPadding(dp(12), dp(10), dp(12), dp(8));
+
+        LinearLayout header = row();
+        TextView title = label("Desktop · Browse & Pull", 15, TEAL);
+        title.setTypeface(null, Typeface.BOLD);
+        header.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
+        if (!remotePath.isEmpty()) {
+            header.addView(compactButton("↑ Up", this::navigateRemoteUp));
+        }
+        header.addView(compactButton("↻", this::loadRemoteFolder));
+        pane.addView(header);
+
+        // Root chips
+        if (serverInfo != null) {
+            JSONArray roots = serverInfo.optJSONArray("roots");
+            if (roots != null && roots.length() > 0) {
+                LinearLayout chipRow = row();
+                chipRow.setPadding(0, dp(4), 0, dp(4));
+                for (int i = 0; i < roots.length(); i++) {
+                    JSONObject r = roots.optJSONObject(i);
+                    if (r == null) continue;
+                    final String id = r.optString("id");
+                    String labelText = r.optString("label", id) + (r.optBoolean("writable") ? " (Inbox)" : "");
+                    boolean active = id.equals(remoteRootId);
+                    Button chip = compactButton(labelText, () -> {
+                        remoteRootId = id;
+                        remotePath = "";
+                        loadRemoteFolder();
+                    });
+                    chip.setTextColor(active ? BG : FG);
+                    chip.setBackgroundColor(active ? TEAL : PANEL);
+                    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, dp(34));
+                    lp.rightMargin = dp(6);
+                    chipRow.addView(chip, lp);
+                }
+                pane.addView(chipRow);
+            }
+        }
+
+        String breadcrumb = "/" + remoteRootId + (remotePath.isEmpty() ? "" : "/" + remotePath);
+        TextView crumbView = label(breadcrumb, 13, MUTED);
+        crumbView.setSingleLine(true);
+        crumbView.setEllipsize(TextUtils.TruncateAt.START);
+        pane.addView(crumbView);
+
+        if (!remoteStatus.isEmpty()) {
+            pane.addView(label(remoteStatus, 12, remoteStatus.startsWith("Error") ? RED : MUTED));
+        }
+
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout listBox = column();
+        scroll.addView(listBox);
+        pane.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+
+        if (!remoteLoading && remoteEntries.length() == 0) {
+            listBox.addView(label("Folder is empty.", 13, MUTED));
+        }
+
+        for (int i = 0; i < remoteEntries.length(); i++) {
+            JSONObject entry = remoteEntries.optJSONObject(i);
+            if (entry == null) continue;
+            final String name = entry.optString("name");
+            final boolean isDir = entry.optBoolean("is_dir");
+            final long size = entry.optLong("size", 0L);
+
+            LinearLayout row = entryRow();
+            String icon = isDir ? "📁 " : "⬇ ";
+            String meta = isDir ? "Folder" : MoverApi.formatBytes(size) + " · Tap to pull to Phone";
+            TextView tv = label(icon + name + "\n" + meta, 13, FG);
+            tv.setPadding(0, 0, 0, 0);
+            row.addView(tv, new LinearLayout.LayoutParams(0, -2, 1));
+            row.setOnClickListener(v -> {
+                if (isDir) {
+                    remotePath = remotePath.isEmpty() ? name : remotePath + "/" + name;
+                    loadRemoteFolder();
+                } else {
+                    confirmAndPullRemoteFile(name, size);
+                }
+            });
+            listBox.addView(row, marginBottom(dp(5)));
+        }
+        return pane;
+    }
+
+    private void navigateRemoteUp() {
+        if (remotePath.isEmpty()) return;
+        int slash = remotePath.lastIndexOf('/');
+        remotePath = slash > 0 ? remotePath.substring(0, slash) : "";
+        loadRemoteFolder();
+    }
+
+    private void loadRemoteFolder() {
+        if (api == null) return;
+        final MoverApi client = api;
+        final String rootId = remoteRootId;
+        final String path = remotePath;
+        final int gen = ++generation;
+        remoteLoading = true;
+        remoteStatus = "Loading…";
+        render();
+        browseExec.execute(() -> {
+            try {
+                JSONObject res = client.list(rootId, path);
+                JSONArray entries = res.optJSONArray("entries");
+                if (entries == null) entries = new JSONArray();
+                final JSONArray finalEntries = entries;
+                runOnUiThread(() -> {
+                    if (gen != generation) return;
+                    remoteLoading = false;
+                    remoteEntries = finalEntries;
+                    remoteStatus = finalEntries.length() + " item" + (finalEntries.length() == 1 ? "" : "s");
+                    render();
+                });
+            } catch (Exception ex) {
+                runOnUiThread(() -> {
+                    if (gen != generation) return;
+                    remoteLoading = false;
+                    remoteStatus = "Error: " + describeError(ex);
+                    render();
+                });
+            }
+        });
+    }
+
+    private void launchFilePicker() {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        startActivityForResult(intent, REQ_PICK_FILES);
+    }
+
+    private void launchFolderPicker() {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        startActivityForResult(intent, REQ_PICK_FOLDER);
+    }
+
+    private void confirmAndPushLocalFile(final LocalDocuments.LocalItem item) {
+        if (transferBusy) {
+            toast("Wait for the current transfer to finish.");
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Push to Desktop Inbox?")
+                .setMessage(item.name + " (" + MoverApi.formatBytes(item.size) + ")\n\n"
+                        + "Streams with SHA-256 verification. Existing files on desktop are never overwritten.")
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Push →", (d, w) -> pushSingleItem(item, false, -1))
+                .show();
+    }
+
+    private void pushSingleItem(final LocalDocuments.LocalItem item, final boolean removeFromQueue, final int queueIdx) {
+        if (api == null) {
+            toast("Connect to desktop first.");
+            return;
+        }
+        if (transferBusy) {
+            toast("A transfer is already running.");
+            return;
+        }
+        final List<LocalDocuments.LocalItem> batch = new ArrayList<>();
+        batch.add(item);
+        runUploadBatch(batch, removeFromQueue, queueIdx);
+    }
+
+    private void pushAllQueued() {
+        if (api == null || pendingUploads.isEmpty() || transferBusy) return;
+        final List<LocalDocuments.LocalItem> batch = new ArrayList<>(pendingUploads);
+        runUploadBatch(batch, true, -2);
+    }
+
+    private void runUploadBatch(final List<LocalDocuments.LocalItem> items, final boolean removeQueued, final int singleIdx) {
+        final MoverApi client = api;
+        transferBusy = true;
+        transferCancel = new AtomicBoolean(false);
+        final AtomicBoolean cancelFlag = transferCancel;
+        setTransferProgress("Preparing upload…", "", -1);
+
+        transferExec.execute(() -> {
+            int succeeded = 0;
+            for (int i = 0; i < items.size(); i++) {
+                if (cancelFlag.get()) break;
+                final LocalDocuments.LocalItem item = items.get(i);
+                final String prefix = items.size() > 1 ? "[" + (i + 1) + "/" + items.size() + "] " : "";
+                try {
+                    postProgress(prefix + "Hashing " + item.name, "Computing SHA-256…", 0);
+                    final String sha256;
+                    try (InputStream hashStream = getContentResolver().openInputStream(item.uri)) {
+                        if (hashStream == null) throw new IOException("Could not open phone file.");
+                        sha256 = MoverApi.computeSha256(hashStream, item.size,
+                                (done, total) -> postProgress(prefix + "Hashing " + item.name,
+                                        MoverApi.formatBytes(done) + (total > 0 ? " / " + MoverApi.formatBytes(total) : ""),
+                                        total > 0 ? (int) ((done * 100L) / total) : -1),
+                                cancelFlag);
+                    }
+                    postProgress(prefix + "Uploading " + item.name, "Streaming to desktop inbox…", 0);
+                    final JSONObject receipt;
+                    try (InputStream uploadStream = getContentResolver().openInputStream(item.uri)) {
+                        if (uploadStream == null) throw new IOException("Could not reopen phone file.");
+                        receipt = client.upload(item.name, item.size, sha256, uploadStream,
+                                (done, total) -> postProgress(prefix + "Uploading " + item.name,
+                                        MoverApi.formatBytes(done) + (total > 0 ? " / " + MoverApi.formatBytes(total) : ""),
+                                        total > 0 ? (int) ((done * 100L) / total) : -1),
+                                cancelFlag);
+                    }
+                    String savedName = receipt.optString("saved_name", item.name);
+                    long bytes = receipt.optLong("bytes", item.size);
+                    String digest = receipt.optString("sha256", sha256);
+                    String shortSha = digest.length() >= 10 ? digest.substring(0, 10) : digest;
+                    appendLog("PUSH OK · " + savedName + " (" + MoverApi.formatBytes(bytes) + " · sha256:" + shortSha + ")");
+                    succeeded++;
+                } catch (Exception ex) {
+                    appendLog("ERR PUSH · " + item.name + ": " + describeError(ex));
+                }
+            }
+            final int doneCount = succeeded;
+            runOnUiThread(() -> {
+                transferBusy = false;
+                if (removeQueued && doneCount > 0) {
+                    if (singleIdx == -2 && doneCount == items.size()) {
+                        pendingUploads.clear();
+                    } else if (singleIdx >= 0 && singleIdx < pendingUploads.size()) {
+                        pendingUploads.remove(singleIdx);
+                    }
+                }
+                toast(doneCount > 0
+                        ? "Pushed " + doneCount + " file" + (doneCount == 1 ? "" : "s") + " to Desktop Inbox."
+                        : "Upload did not complete.");
+                render();
+                if ("inbox".equals(remoteRootId)) loadRemoteFolder();
+            });
+        });
+    }
+
+    private void confirmAndPullRemoteFile(final String name, final long size) {
+        if (transferBusy) {
+            toast("Wait for the current transfer to finish.");
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Download to Phone?")
+                .setMessage(name + " (" + MoverApi.formatBytes(size) + ")\n\n"
+                        + "Saves into Downloads/TeamyMover/ on this phone.")
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("← Download", (d, w) -> pullRemoteFile(name, size))
+                .show();
+    }
+
+    private void pullRemoteFile(final String name, final long expectedSize) {
+        if (api == null || transferBusy) return;
+        final MoverApi client = api;
+        final String rootId = remoteRootId;
+        final String relPath = remotePath.isEmpty() ? name : remotePath + "/" + name;
+
+        transferBusy = true;
+        transferCancel = new AtomicBoolean(false);
+        final AtomicBoolean cancelFlag = transferCancel;
+        setTransferProgress("Downloading " + name, "Starting…", 0);
+
+        transferExec.execute(() -> {
+            LocalDocuments.DownloadTarget target = null;
+            boolean ok = false;
+            try {
+                target = LocalDocuments.openDownloadDestination(this, name);
+                MoverApi.DownloadResult res;
+                try {
+                    res = client.download(rootId, relPath, target.stream,
+                            (done, total) -> {
+                                long denom = total > 0 ? total : expectedSize;
+                                postProgress("Downloading " + name,
+                                        MoverApi.formatBytes(done) + (denom > 0 ? " / " + MoverApi.formatBytes(denom) : ""),
+                                        denom > 0 ? (int) ((done * 100L) / denom) : -1);
+                            },
+                            cancelFlag);
+                } finally {
+                    target.stream.close();
+                }
+                ok = true;
+                LocalDocuments.finalizeDownload(this, target, true);
+                String shortSha = res.sha256.length() >= 10 ? res.sha256.substring(0, 10) : res.sha256;
+                appendLog("PULL OK · " + target.displayLocation + " (" + MoverApi.formatBytes(res.bytes) + " · sha256:" + shortSha + ")");
+                final String destLabel = target.displayLocation;
+                runOnUiThread(() -> {
+                    transferBusy = false;
+                    toast("Saved to " + destLabel);
+                    render();
+                });
+            } catch (Exception ex) {
+                if (target != null) {
+                    LocalDocuments.finalizeDownload(this, target, false);
+                }
+                appendLog("ERR PULL · " + name + ": " + describeError(ex));
+                runOnUiThread(() -> {
+                    transferBusy = false;
+                    toast("Download failed: " + describeError(ex));
+                    render();
+                });
+            }
+        });
+    }
+
+    private void appendLog(final String entry) {
+        runOnUiThread(() -> {
+            transferLog.add(0, entry);
+            while (transferLog.size() > 12) {
+                transferLog.remove(transferLog.size() - 1);
+            }
+        });
+    }
+
+    private void postProgress(final String title, final String detail, final int pct) {
+        runOnUiThread(() -> setTransferProgress(title, detail, pct));
+    }
+
+    private void setTransferProgress(String title, String detail, int pct) {
+        transferHeadline = title;
+        transferDetail = detail;
+        transferPercent = pct;
+        updateTransferBarViews();
+    }
+
+    private static String describeError(Exception ex) {
+        if (ex instanceof UnknownHostException) return "Could not resolve the Tailscale host. Is Tailscale connected?";
+        if (ex instanceof ConnectException) return "Could not reach desktop. Check `teamy-mover serve` and `tailscale serve`.";
+        if (ex instanceof SocketTimeoutException) return "Connection timed out.";
+        if (ex instanceof SSLException) return "TLS error while connecting to Tailscale Serve.";
+        return ex.getMessage() == null ? ex.getClass().getSimpleName() : ex.getMessage();
+    }
+
+    private int dp(int value) {
+        return Math.round(value * getResources().getDisplayMetrics().density);
+    }
+
+    private LinearLayout column() {
+        LinearLayout v = new LinearLayout(this);
+        v.setOrientation(LinearLayout.VERTICAL);
+        return v;
+    }
+
+    private LinearLayout row() {
+        LinearLayout v = new LinearLayout(this);
+        v.setOrientation(LinearLayout.HORIZONTAL);
+        v.setGravity(Gravity.CENTER_VERTICAL);
+        return v;
+    }
+
+    private LinearLayout card() {
+        LinearLayout v = column();
+        v.setBackgroundColor(PANEL);
+        v.setPadding(dp(12), dp(10), dp(12), dp(10));
+        return v;
+    }
+
+    private LinearLayout entryRow() {
+        LinearLayout v = row();
+        v.setBackgroundColor(PANEL);
+        v.setPadding(dp(12), dp(10), dp(12), dp(10));
+        v.setMinimumHeight(dp(54));
+        v.setClickable(true);
+        v.setFocusable(true);
+        v.setBackground(new RippleDrawable(
+                ColorStateList.valueOf(0x3370e7cf),
+                new ColorDrawable(PANEL),
+                new ColorDrawable(0xffffffff)));
+        return v;
+    }
+
+    private TextView label(String text, int sp, int color) {
+        TextView v = new TextView(this);
+        v.setText(text);
+        v.setTextSize(sp);
+        v.setTextColor(color);
+        v.setPadding(dp(2), dp(3), dp(2), dp(3));
+        return v;
+    }
+
+    private EditText input(String hint, String initial, int type) {
+        EditText v = new EditText(this);
+        v.setSingleLine(true);
+        v.setInputType(type);
+        v.setText(initial);
+        v.setHint(hint);
+        v.setTextColor(FG);
+        v.setHintTextColor(MUTED);
+        v.setSaveEnabled(false);
+        return v;
+    }
+
+    private Button actionButton(String text, int bg, int fg, Runnable click) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setAllCaps(false);
+        b.setTextColor(fg);
+        b.setBackgroundColor(bg);
+        b.setTypeface(null, Typeface.BOLD);
+        b.setOnClickListener(v -> click.run());
+        return b;
+    }
+
+    private Button compactButton(String text, Runnable click) {
+        Button b = new Button(this, null, android.R.attr.borderlessButtonStyle);
+        b.setText(text);
+        b.setAllCaps(false);
+        b.setTextSize(13);
+        b.setTextColor(TEAL);
+        b.setMinWidth(0);
+        b.setMinimumWidth(0);
+        b.setPadding(dp(10), dp(4), dp(10), dp(4));
+        b.setBackground(new RippleDrawable(
+                ColorStateList.valueOf(0x3370e7cf),
+                null,
+                new ColorDrawable(0xffffffff)));
+        b.setOnClickListener(v -> click.run());
+        return b;
+    }
+
+    private LinearLayout.LayoutParams marginTop(int px) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+        lp.topMargin = px;
+        return lp;
+    }
+
+    private LinearLayout.LayoutParams marginBottom(int px) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+        lp.bottomMargin = px;
+        return lp;
+    }
+
+    private void toast(String message) {
+        Toast.makeText(this, message, Toast.LENGTH_SHORT).show();
+    }
+}
