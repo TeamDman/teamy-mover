@@ -3,10 +3,12 @@ package app.teamy.mover;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.PendingIntent;
+import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Intent;
 import android.content.IntentSender;
+import android.content.pm.PackageInstaller;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
@@ -18,6 +20,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.provider.DocumentsContract;
 import android.provider.MediaStore;
+import android.provider.Settings;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.TextUtils;
@@ -35,6 +38,7 @@ import android.widget.TextView;
 import android.widget.Toast;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.ConnectException;
 import java.net.SocketTimeoutException;
 import java.net.UnknownHostException;
@@ -66,8 +70,27 @@ public final class MainActivity extends Activity {
     private static final int REQ_PICK_BACKUP_FOLDER = 1003;
     private static final int REQ_MEDIA_PERMS = 1004;
     private static final int REQ_TRASH_MEDIA = 1005;
+    private static final int REQ_UNKNOWN_SOURCES = 1006;
+
+    private static final String ACTION_INSTALL_RESULT = "app.teamy.mover.INSTALL_RESULT";
 
     private enum Tab { CONNECT, PHONE, DESKTOP, BACKUP }
+
+    private static final class RecentDownload {
+        final String name;
+        final Uri uri;
+        final String mimeType;
+        final String displayLocation;
+        final long size;
+
+        RecentDownload(String name, Uri uri, String mimeType, String displayLocation, long size) {
+            this.name = name;
+            this.uri = uri;
+            this.mimeType = mimeType;
+            this.displayLocation = displayLocation;
+            this.size = size;
+        }
+    }
 
     private static final class BackupEntry {
         final LocalDocuments.BackupCandidate candidate;
@@ -88,9 +111,13 @@ public final class MainActivity extends Activity {
     private final ExecutorService browseExec = Executors.newSingleThreadExecutor();
     private final ExecutorService transferExec = Executors.newSingleThreadExecutor();
     private final List<LocalDocuments.LocalItem> pendingUploads = new ArrayList<>();
+    private final List<RecentDownload> recentDownloads = new ArrayList<>();
     private final List<String> transferLog = new ArrayList<>();
     private final List<String> localDocStack = new ArrayList<>();
     private final List<String> localLabelStack = new ArrayList<>();
+
+    private Uri pendingApkInstallUri;
+    private String pendingApkInstallName;
 
     private ConnectionStore connections;
     private BackupHashCache hashCache;
@@ -158,6 +185,9 @@ public final class MainActivity extends Activity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
+        if (handleInstallResultIntent(intent)) {
+            return;
+        }
         if (ingestShareIntent(intent)) {
             if (api != null) {
                 activeTab = Tab.PHONE;
@@ -203,6 +233,18 @@ public final class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_UNKNOWN_SOURCES) {
+            Uri apkUri = pendingApkInstallUri;
+            String apkName = pendingApkInstallName;
+            pendingApkInstallUri = null;
+            pendingApkInstallName = null;
+            if (apkUri != null && (Build.VERSION.SDK_INT < 26 || getPackageManager().canRequestPackageInstalls())) {
+                installApkFromUri(apkUri, apkName == null ? "update.apk" : apkName);
+            } else if (apkUri != null) {
+                toast("Enable 'Install unknown apps' for Teamy Mover to install APKs.");
+            }
+            return;
+        }
         if (resultCode != RESULT_OK || data == null) return;
         if (requestCode == REQ_PICK_FILES) {
             int added = 0;
@@ -317,6 +359,14 @@ public final class MainActivity extends Activity {
             return true;
         }
         return false;
+    }
+
+    @SuppressWarnings("deprecation")
+    private static Intent getParcelableExtraIntent(Intent intent, String key) {
+        if (Build.VERSION.SDK_INT >= 33) {
+            return intent.getParcelableExtra(key, Intent.class);
+        }
+        return intent.getParcelableExtra(key);
     }
 
     @SuppressWarnings("deprecation")
@@ -830,6 +880,8 @@ public final class MainActivity extends Activity {
                 TextView info = label(item.name + "\n" + MoverApi.formatBytes(item.size), 13, FG);
                 info.setPadding(0, 0, dp(6), 0);
                 row.addView(info, new LinearLayout.LayoutParams(0, -2, 1));
+                row.addView(compactButton(LocalDocuments.isApkFilename(item.name) ? "Install" : "Open",
+                        () -> openLocalFile(item.uri, item.name, null)));
                 row.addView(compactButton("Push →", () -> pushSingleItem(item, true, idx)));
                 queueCard.addView(row);
             }
@@ -877,11 +929,15 @@ public final class MainActivity extends Activity {
             }
             for (final LocalDocuments.LocalItem item : localEntries) {
                 LinearLayout row = entryRow();
-                String icon = item.isDir ? "📁 " : "📄 ";
-                String meta = item.isDir ? "Folder" : MoverApi.formatBytes(item.size) + " · Tap to push →";
+                String icon = item.isDir ? "📁 " : (LocalDocuments.isApkFilename(item.name) ? "📦 " : "📄 ");
+                String meta = item.isDir ? "Folder" : MoverApi.formatBytes(item.size) + " · Tap to open or push";
                 TextView tv = label(icon + item.name + "\n" + meta, 13, FG);
                 tv.setPadding(0, 0, 0, 0);
                 row.addView(tv, new LinearLayout.LayoutParams(0, -2, 1));
+                if (!item.isDir) {
+                    row.addView(compactButton(LocalDocuments.isApkFilename(item.name) ? "Install" : "Open",
+                            () -> openLocalFile(item.uri, item.name, null)));
+                }
                 row.setOnClickListener(v -> {
                     if (item.isDir) {
                         localDocStack.add(item.documentId);
@@ -893,6 +949,11 @@ public final class MainActivity extends Activity {
                 });
                 body.addView(row, marginBottom(dp(5)));
             }
+        }
+
+        // Recent Downloads (quick Open / Install)
+        if (!recentDownloads.isEmpty()) {
+            body.addView(buildRecentDownloadsCard(), marginTop(dp(10)));
         }
 
         // Recent transfer receipts
@@ -963,6 +1024,10 @@ public final class MainActivity extends Activity {
         LinearLayout listBox = column();
         scroll.addView(listBox);
         pane.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+
+        if (!recentDownloads.isEmpty()) {
+            listBox.addView(buildRecentDownloadsCard(), marginBottom(dp(8)));
+        }
 
         if (!remoteLoading && remoteEntries.length() == 0) {
             listBox.addView(label("Folder is empty.", 13, MUTED));
@@ -1116,6 +1181,9 @@ public final class MainActivity extends Activity {
                 itemBox.addView(label(entry.candidate.name + "\n" + detail, 12, FG));
 
                 LinearLayout btnRow = row();
+                Button viewBtn = compactButton("View",
+                        () -> openLocalFile(entry.candidate.uri, entry.candidate.name, null));
+                btnRow.addView(viewBtn);
                 Button trashBtn = compactButton("Trash locally", () -> trashSingleEntry(entry));
                 trashBtn.setTextColor(RED);
                 btnRow.addView(trashBtn);
@@ -1141,10 +1209,16 @@ public final class MainActivity extends Activity {
                     break;
                 }
                 rendered++;
+                final BackupEntry clickableEntry = entry;
                 String suffix = entry.vanishedUnrecorded ? " · vanished on desktop" : "";
-                missCard.addView(label(
+                LinearLayout missRow = row();
+                TextView missTv = label(
                         "• " + entry.candidate.name + " (" + MoverApi.formatBytes(entry.candidate.size) + suffix + ")",
-                        12, FG));
+                        12, FG);
+                missRow.addView(missTv, new LinearLayout.LayoutParams(0, -2, 1));
+                missRow.addView(compactButton("View",
+                        () -> openLocalFile(clickableEntry.candidate.uri, clickableEntry.candidate.name, null)));
+                missCard.addView(missRow);
             }
             body.addView(missCard, marginBottom(dp(10)));
         }
@@ -1542,11 +1616,13 @@ public final class MainActivity extends Activity {
             toast("Wait for the current transfer to finish.");
             return;
         }
+        String openLabel = LocalDocuments.isApkFilename(item.name) ? "Install APK" : "Open";
         new AlertDialog.Builder(this)
-                .setTitle("Push to Desktop Inbox?")
-                .setMessage(item.name + " (" + MoverApi.formatBytes(item.size) + ")\n\n"
-                        + "Streams with SHA-256 verification. Existing files on desktop are never overwritten.")
+                .setTitle(item.name)
+                .setMessage(MoverApi.formatBytes(item.size) + "\n\n"
+                        + "Open this file on your phone, or stream it to Desktop Inbox with SHA-256 verification.")
                 .setNegativeButton("Cancel", null)
+                .setNeutralButton(openLabel, (d, w) -> openLocalFile(item.uri, item.name, null))
                 .setPositiveButton("Push →", (d, w) -> pushSingleItem(item, false, -1))
                 .show();
     }
@@ -1642,16 +1718,19 @@ public final class MainActivity extends Activity {
             toast("Wait for the current transfer to finish.");
             return;
         }
+        boolean isApk = LocalDocuments.isApkFilename(name);
+        String openLabel = isApk ? "← Download & Install" : "← Download & Open";
         new AlertDialog.Builder(this)
                 .setTitle("Download to Phone?")
                 .setMessage(name + " (" + MoverApi.formatBytes(size) + ")\n\n"
                         + "Saves into Downloads/TeamyMover/ on this phone.")
                 .setNegativeButton("Cancel", null)
-                .setPositiveButton("← Download", (d, w) -> pullRemoteFile(name, size))
+                .setNeutralButton("← Download only", (d, w) -> pullRemoteFile(name, size, false))
+                .setPositiveButton(openLabel, (d, w) -> pullRemoteFile(name, size, true))
                 .show();
     }
 
-    private void pullRemoteFile(final String name, final long expectedSize) {
+    private void pullRemoteFile(final String name, final long expectedSize, final boolean openAfterDownload) {
         if (api == null || transferBusy) return;
         final MoverApi client = api;
         final String rootId = remoteRootId;
@@ -1664,7 +1743,6 @@ public final class MainActivity extends Activity {
 
         transferExec.execute(() -> {
             LocalDocuments.DownloadTarget target = null;
-            boolean ok = false;
             try {
                 target = LocalDocuments.openDownloadDestination(this, name);
                 MoverApi.DownloadResult res;
@@ -1680,15 +1758,26 @@ public final class MainActivity extends Activity {
                 } finally {
                     target.stream.close();
                 }
-                ok = true;
                 LocalDocuments.finalizeDownload(this, target, true);
                 String shortSha = res.sha256.length() >= 10 ? res.sha256.substring(0, 10) : res.sha256;
                 appendLog("PULL OK · " + target.displayLocation + " (" + MoverApi.formatBytes(res.bytes) + " · sha256:" + shortSha + ")");
                 final String destLabel = target.displayLocation;
+                final Uri savedUri = target.mediaUri;
+                final String mimeType = target.mimeType;
+                final long savedBytes = res.bytes;
                 runOnUiThread(() -> {
                     transferBusy = false;
+                    if (savedUri != null) {
+                        recentDownloads.add(0, new RecentDownload(name, savedUri, mimeType, destLabel, savedBytes));
+                        while (recentDownloads.size() > 8) {
+                            recentDownloads.remove(recentDownloads.size() - 1);
+                        }
+                    }
                     toast("Saved to " + destLabel);
                     render();
+                    if (openAfterDownload && savedUri != null) {
+                        openLocalFile(savedUri, name, mimeType);
+                    }
                 });
             } catch (Exception ex) {
                 if (target != null) {
@@ -1702,6 +1791,173 @@ public final class MainActivity extends Activity {
                 });
             }
         });
+    }
+
+    private LinearLayout buildRecentDownloadsCard() {
+        LinearLayout box = card();
+        LinearLayout hdr = row();
+        hdr.addView(label("Downloaded Files (" + recentDownloads.size() + ")", 13, TEAL),
+                new LinearLayout.LayoutParams(0, -2, 1));
+        hdr.addView(compactButton("Clear", () -> {
+            recentDownloads.clear();
+            render();
+        }));
+        box.addView(hdr);
+
+        for (final RecentDownload dl : recentDownloads) {
+            LinearLayout itemRow = row();
+            itemRow.setPadding(0, dp(3), 0, dp(3));
+            boolean isApk = LocalDocuments.isApkFilename(dl.name);
+            String icon = isApk ? "📦 " : "📄 ";
+            TextView tv = label(icon + dl.name + "\n" + MoverApi.formatBytes(dl.size) + " · " + dl.displayLocation, 12, FG);
+            tv.setPadding(0, 0, dp(6), 0);
+            itemRow.addView(tv, new LinearLayout.LayoutParams(0, -2, 1));
+            Button openBtn = compactButton(isApk ? "Install" : "Open",
+                    () -> openLocalFile(dl.uri, dl.name, dl.mimeType));
+            openBtn.setTextColor(isApk ? GREEN : TEAL);
+            itemRow.addView(openBtn);
+            box.addView(itemRow);
+        }
+        return box;
+    }
+
+    private void openLocalFile(final Uri uri, final String filename, final String mimeTypeHint) {
+        if (uri == null) {
+            toast("File URI unavailable.");
+            return;
+        }
+        String mime = (mimeTypeHint != null && !mimeTypeHint.isEmpty())
+                ? mimeTypeHint
+                : LocalDocuments.guessMimeType(filename);
+        if (LocalDocuments.isApkFilename(filename)
+                || "application/vnd.android.package-archive".equalsIgnoreCase(mime)) {
+            installApkFromUri(uri, filename == null ? "update.apk" : filename);
+            return;
+        }
+        try {
+            Intent view = new Intent(Intent.ACTION_VIEW);
+            view.setDataAndType(uri, mime);
+            view.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(view);
+        } catch (ActivityNotFoundException noDirectApp) {
+            try {
+                Intent fallback = new Intent(Intent.ACTION_VIEW);
+                fallback.setDataAndType(uri, "*/*");
+                fallback.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                startActivity(Intent.createChooser(fallback, "Open " + (filename == null ? "file" : filename)));
+            } catch (Exception ex) {
+                toast("No app installed to open " + (filename == null ? "this file" : filename) + ".");
+            }
+        } catch (Exception ex) {
+            toast("Could not open file: " + describeError(ex));
+        }
+    }
+
+    private void installApkFromUri(final Uri apkUri, final String filename) {
+        if (Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
+            pendingApkInstallUri = apkUri;
+            pendingApkInstallName = filename;
+            new AlertDialog.Builder(this)
+                    .setTitle("Allow APK Installs?")
+                    .setMessage("Android requires 'Install unknown apps' permission for Teamy Mover before it can launch APK installations directly.\n\n"
+                            + "Tap Open Settings, enable the toggle, then press Back to continue installing " + filename + ".")
+                    .setNegativeButton("Cancel", null)
+                    .setPositiveButton("Open Settings", (d, w) -> {
+                        Intent settings = new Intent(
+                                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                Uri.parse("package:" + getPackageName()));
+                        startActivityForResult(settings, REQ_UNKNOWN_SOURCES);
+                    })
+                    .show();
+            return;
+        }
+
+        toast("Preparing " + filename + " for install…");
+        transferExec.execute(() -> {
+            PackageInstaller.Session session = null;
+            try {
+                PackageInstaller installer = getPackageManager().getPackageInstaller();
+                PackageInstaller.SessionParams params =
+                        new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL);
+                int sessionId = installer.createSession(params);
+                session = installer.openSession(sessionId);
+                try (InputStream in = getContentResolver().openInputStream(apkUri)) {
+                    if (in == null) {
+                        throw new IOException("Could not open APK stream.");
+                    }
+                    try (OutputStream out = session.openWrite("package", 0, -1)) {
+                        byte[] buf = new byte[64 * 1024];
+                        int n;
+                        while ((n = in.read(buf)) != -1) {
+                            out.write(buf, 0, n);
+                        }
+                        session.fsync(out);
+                    }
+                }
+                Intent callback = new Intent(this, MainActivity.class);
+                callback.setAction(ACTION_INSTALL_RESULT);
+                callback.putExtra("apk_name", filename);
+                int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+                if (Build.VERSION.SDK_INT >= 31) {
+                    flags |= PendingIntent.FLAG_MUTABLE;
+                }
+                PendingIntent pending = PendingIntent.getActivity(this, sessionId, callback, flags);
+                session.commit(pending.getIntentSender());
+                session.close();
+                session = null;
+            } catch (Exception ex) {
+                if (session != null) {
+                    try {
+                        session.abandon();
+                    } catch (Exception ignored) {
+                        // Best-effort cleanup.
+                    }
+                }
+                runOnUiThread(() -> toast("APK install error: " + describeError(ex)));
+            }
+        });
+    }
+
+    private boolean handleInstallResultIntent(Intent intent) {
+        if (intent == null || !ACTION_INSTALL_RESULT.equals(intent.getAction())) {
+            return false;
+        }
+        int status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE);
+        String apkName = intent.getStringExtra("apk_name");
+        if (apkName == null || apkName.isEmpty()) apkName = "APK";
+
+        if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
+            Intent confirm = getParcelableExtraIntent(intent, Intent.EXTRA_INTENT);
+            if (confirm != null) {
+                try {
+                    confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(confirm);
+                } catch (Exception ex) {
+                    toast("Could not launch Android installer prompt: " + describeError(ex));
+                }
+            }
+            return true;
+        }
+        if (status == PackageInstaller.STATUS_SUCCESS) {
+            appendLog("INSTALL OK · " + apkName);
+            toast("Installed " + apkName);
+            render();
+            return true;
+        }
+        if (status == PackageInstaller.STATUS_FAILURE_ABORTED) {
+            toast("Installation cancelled.");
+            return true;
+        }
+        String msg = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE);
+        String detail = (msg != null && !msg.isEmpty()) ? msg : ("Install failed (code " + status + ").");
+        appendLog("ERR INSTALL · " + apkName + ": " + detail);
+        new AlertDialog.Builder(this)
+                .setTitle("APK Install Failed")
+                .setMessage(detail)
+                .setPositiveButton("OK", null)
+                .show();
+        render();
+        return true;
     }
 
     private void appendLog(final String entry) {

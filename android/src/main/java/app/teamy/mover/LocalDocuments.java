@@ -11,6 +11,7 @@ import android.os.Environment;
 import android.provider.DocumentsContract;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
+import android.webkit.MimeTypeMap;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -75,12 +76,75 @@ final class LocalDocuments {
         final OutputStream stream;
         final String displayLocation;
         final Uri mediaUri;
+        final String mimeType;
 
-        DownloadTarget(OutputStream stream, String displayLocation, Uri mediaUri) {
+        DownloadTarget(OutputStream stream, String displayLocation, Uri mediaUri, String mimeType) {
             this.stream = stream;
             this.displayLocation = displayLocation;
             this.mediaUri = mediaUri;
+            this.mimeType = mimeType;
         }
+    }
+
+    static String guessMimeType(String filename) {
+        if (filename == null) return "application/octet-stream";
+        int dot = filename.lastIndexOf('.');
+        if (dot < 0 || dot + 1 >= filename.length()) {
+            return "application/octet-stream";
+        }
+        String ext = filename.substring(dot + 1).toLowerCase(Locale.ROOT);
+        switch (ext) {
+            case "apk": return "application/vnd.android.package-archive";
+            case "jpg":
+            case "jpeg": return "image/jpeg";
+            case "png": return "image/png";
+            case "webp": return "image/webp";
+            case "gif": return "image/gif";
+            case "heic":
+            case "heif": return "image/heic";
+            case "bmp": return "image/bmp";
+            case "mp4":
+            case "m4v": return "video/mp4";
+            case "webm": return "video/webm";
+            case "mkv": return "video/x-matroska";
+            case "mov": return "video/quicktime";
+            case "mp3": return "audio/mpeg";
+            case "wav": return "audio/wav";
+            case "m4a": return "audio/mp4";
+            case "ogg":
+            case "opus": return "audio/ogg";
+            case "pdf": return "application/pdf";
+            case "zip": return "application/zip";
+            case "json":
+            case "ndjson":
+            case "txt":
+            case "log":
+            case "md":
+            case "csv":
+            case "toml":
+            case "yaml":
+            case "yml":
+            case "rs":
+            case "java": return "text/plain";
+            default:
+                break;
+        }
+        try {
+            MimeTypeMap map = MimeTypeMap.getSingleton();
+            if (map != null) {
+                String detected = map.getMimeTypeFromExtension(ext);
+                if (detected != null && !detected.isEmpty()) {
+                    return detected;
+                }
+            }
+        } catch (Throwable ignored) {
+            // Host JVM unit tests run against stub android.jar where MimeTypeMap throws.
+        }
+        return "application/octet-stream";
+    }
+
+    static boolean isApkFilename(String filename) {
+        return filename != null && filename.toLowerCase(Locale.ROOT).endsWith(".apk");
     }
 
     private LocalDocuments() {}
@@ -273,11 +337,12 @@ final class LocalDocuments {
 
     static DownloadTarget openDownloadDestination(Context context, String filename) throws IOException {
         String safeName = sanitizeFilename(filename);
+        String mimeType = guessMimeType(safeName);
         if (Build.VERSION.SDK_INT >= 29) {
             ContentResolver resolver = context.getContentResolver();
             ContentValues values = new ContentValues();
             values.put(MediaStore.Downloads.DISPLAY_NAME, safeName);
-            values.put(MediaStore.Downloads.MIME_TYPE, "application/octet-stream");
+            values.put(MediaStore.Downloads.MIME_TYPE, mimeType);
             values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/TeamyMover");
             values.put(MediaStore.Downloads.IS_PENDING, 1);
             Uri uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
@@ -289,7 +354,7 @@ final class LocalDocuments {
                 resolver.delete(uri, null, null);
                 throw new IOException("Could not open Android Downloads output stream.");
             }
-            return new DownloadTarget(out, "Downloads/TeamyMover/" + safeName, uri);
+            return new DownloadTarget(out, "Downloads/TeamyMover/" + safeName, uri, mimeType);
         }
         File dir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
         if (dir == null) {
@@ -299,7 +364,7 @@ final class LocalDocuments {
             throw new IOException("Could not create local downloads directory.");
         }
         File target = uniqueFile(dir, safeName);
-        return new DownloadTarget(new FileOutputStream(target), target.getAbsolutePath(), null);
+        return new DownloadTarget(new FileOutputStream(target), target.getAbsolutePath(), Uri.fromFile(target), mimeType);
     }
 
     static void finalizeDownload(Context context, DownloadTarget target, boolean success) {

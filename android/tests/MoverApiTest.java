@@ -21,7 +21,22 @@ public final class MoverApiTest {
         assertEquals("512 B", MoverApi.formatBytes(512L), "formatBytes B");
 
         testJpegPayloadHashMatchesRust();
+        testMimeTypeGuessing();
         System.out.println("MoverApiTest passed.");
+    }
+
+    private static void testMimeTypeGuessing() {
+        assertEquals("application/vnd.android.package-archive",
+                LocalDocuments.guessMimeType("teamy-mover-android-0.2.1.apk"), "apk mime");
+        assertEquals("image/jpeg", LocalDocuments.guessMimeType("20230212_072350.JPG"), "jpg mime");
+        assertEquals("image/png", LocalDocuments.guessMimeType("screenshot.png"), "png mime");
+        assertEquals("video/mp4", LocalDocuments.guessMimeType("clip.mp4"), "mp4 mime");
+        assertEquals("application/pdf", LocalDocuments.guessMimeType("manual.pdf"), "pdf mime");
+        assertEquals("text/plain", LocalDocuments.guessMimeType("notes.md"), "md mime");
+        assertEquals("application/octet-stream", LocalDocuments.guessMimeType("noext"), "fallback mime");
+        if (!LocalDocuments.isApkFilename("Teamy.APK") || LocalDocuments.isApkFilename("photo.jpg")) {
+            throw new AssertionError("isApkFilename failed");
+        }
     }
 
     private static void testJpegPayloadHashMatchesRust() throws Exception {
