@@ -67,7 +67,7 @@ try {
     $aligned = Join-Path $work 'aligned.apk'
     Run-Tool (Join-Path $tools 'zipalign.exe') @('-f','4',$unsigned,$aligned)
 
-    $apkName = 'teamy-mover-android-0.1.0.apk'
+    $apkName = 'teamy-mover-android-0.2.0.apk'
     $apk = Join-Path $work $apkName
     $signer = Join-Path $tools 'lib/apksigner.jar'
     Run-Tool $java @('-jar',$signer,'sign','--ks',$key,'--ks-key-alias','androiddebugkey',

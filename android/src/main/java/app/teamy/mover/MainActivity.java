@@ -2,9 +2,12 @@ package app.teamy.mover;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.PendingIntent;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Intent;
+import android.content.IntentSender;
+import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
 import android.graphics.Typeface;
@@ -13,6 +16,8 @@ import android.graphics.drawable.RippleDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.provider.DocumentsContract;
+import android.provider.MediaStore;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.TextUtils;
@@ -53,12 +58,32 @@ public final class MainActivity extends Activity {
     private static final int MUTED = 0xffa4b5ca;
     private static final int TEAL = 0xff70e7cf;
     private static final int GREEN = 0xff86efac;
+    private static final int AMBER = 0xfffcd34d;
     private static final int RED = 0xffffa9b2;
 
     private static final int REQ_PICK_FILES = 1001;
     private static final int REQ_PICK_FOLDER = 1002;
+    private static final int REQ_PICK_BACKUP_FOLDER = 1003;
+    private static final int REQ_MEDIA_PERMS = 1004;
+    private static final int REQ_TRASH_MEDIA = 1005;
 
-    private enum Tab { CONNECT, PHONE, DESKTOP }
+    private enum Tab { CONNECT, PHONE, DESKTOP, BACKUP }
+
+    private static final class BackupEntry {
+        final LocalDocuments.BackupCandidate candidate;
+        MediaPayloadHash.HashBundle hashes;
+        String status = "pending";
+        String existingPath = "";
+        boolean vanishedUnrecorded;
+        String lastKnownPath = "";
+        String tombstoneId = "";
+        String tombstoneReason = "";
+        String tombstoneBy = "";
+
+        BackupEntry(LocalDocuments.BackupCandidate candidate) {
+            this.candidate = candidate;
+        }
+    }
 
     private final ExecutorService browseExec = Executors.newSingleThreadExecutor();
     private final ExecutorService transferExec = Executors.newSingleThreadExecutor();
@@ -68,10 +93,19 @@ public final class MainActivity extends Activity {
     private final List<String> localLabelStack = new ArrayList<>();
 
     private ConnectionStore connections;
+    private BackupHashCache hashCache;
     private MoverApi api;
     private JSONObject serverInfo;
     private String address = "";
     private Tab activeTab = Tab.CONNECT;
+
+    // Photo backup state
+    private String backupSourceMode = "camera-roll";
+    private Uri backupTreeUri;
+    private List<BackupEntry> backupEntries = new ArrayList<>();
+    private List<BackupEntry> pendingTrashEntries = new ArrayList<>();
+    private String backupSummary = "Tap 'Scan & Check' to verify phone photos against desktop.";
+    private boolean pendingScanAfterPermission;
 
     // Local phone folder state
     private Uri localTreeUri;
@@ -104,7 +138,10 @@ public final class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         connections = new ConnectionStore(this);
+        hashCache = new BackupHashCache(this);
         address = connections.address();
+        backupSourceMode = connections.backupSourceMode();
+        restoreBackupTree();
         restoreLocalTree();
         ingestShareIntent(getIntent());
 
@@ -141,6 +178,9 @@ public final class MainActivity extends Activity {
         transferCancel.set(true);
         browseExec.shutdownNow();
         transferExec.shutdownNow();
+        if (hashCache != null) {
+            hashCache.close();
+        }
         super.onDestroy();
     }
 
@@ -196,6 +236,58 @@ public final class MainActivity extends Activity {
                 connections.saveLocalTreeUri(tree.toString());
                 openLocalTree(tree);
             }
+        } else if (requestCode == REQ_PICK_BACKUP_FOLDER) {
+            Uri tree = data.getData();
+            if (tree != null) {
+                int takeFlags = data.getFlags()
+                        & (Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+                try {
+                    getContentResolver().takePersistableUriPermission(tree,
+                            takeFlags == 0 ? Intent.FLAG_GRANT_READ_URI_PERMISSION : takeFlags);
+                } catch (SecurityException ignored) {
+                    // Use session grant if provider declines persistable permission.
+                }
+                backupTreeUri = tree;
+                connections.saveBackupTreeUri(tree.toString());
+                backupSourceMode = "saf-folder";
+                connections.saveBackupSourceMode(backupSourceMode);
+                toast("Backup folder selected.");
+                render();
+                startBackupScan();
+            }
+        } else if (requestCode == REQ_TRASH_MEDIA) {
+            if (!pendingTrashEntries.isEmpty()) {
+                int count = pendingTrashEntries.size();
+                for (BackupEntry entry : pendingTrashEntries) {
+                    entry.status = "trashed";
+                }
+                pendingTrashEntries.clear();
+                toast("Moved " + count + " item" + (count == 1 ? "" : "s") + " to Android Trash.");
+                render();
+            }
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_MEDIA_PERMS) {
+            boolean granted = false;
+            if (grantResults != null) {
+                for (int r : grantResults) {
+                    if (r == PackageManager.PERMISSION_GRANTED) {
+                        granted = true;
+                        break;
+                    }
+                }
+            }
+            if (granted && pendingScanAfterPermission) {
+                pendingScanAfterPermission = false;
+                startBackupScan();
+            } else {
+                pendingScanAfterPermission = false;
+                toast("Media permission denied. You can also use 'Folder (SAF)' without broad permissions.");
+            }
         }
     }
 
@@ -241,6 +333,16 @@ public final class MainActivity extends Activity {
             return intent.getParcelableArrayListExtra(key, Uri.class);
         }
         return intent.getParcelableArrayListExtra(key);
+    }
+
+    private void restoreBackupTree() {
+        String raw = connections.backupTreeUri();
+        if (raw == null || raw.isEmpty()) return;
+        try {
+            backupTreeUri = Uri.parse(raw);
+        } catch (Exception ignored) {
+            connections.saveBackupTreeUri("");
+        }
     }
 
     private void restoreLocalTree() {
@@ -351,7 +453,7 @@ public final class MainActivity extends Activity {
     }
 
     private boolean isSplitView() {
-        return api != null && activeTab != Tab.CONNECT
+        return api != null && (activeTab == Tab.PHONE || activeTab == Tab.DESKTOP)
                 && getResources().getConfiguration().screenWidthDp >= 640;
     }
 
@@ -399,6 +501,8 @@ public final class MainActivity extends Activity {
             contentHost.addView(divider, new LinearLayout.LayoutParams(dp(1), -1));
             LinearLayout right = buildDesktopPane();
             contentHost.addView(right, new LinearLayout.LayoutParams(0, -1, 1));
+        } else if (activeTab == Tab.BACKUP) {
+            contentHost.addView(buildBackupPane(), new LinearLayout.LayoutParams(-1, -1));
         } else if (activeTab == Tab.PHONE) {
             contentHost.addView(buildPhonePane(), new LinearLayout.LayoutParams(-1, -1));
         } else {
@@ -510,11 +614,20 @@ public final class MainActivity extends Activity {
             render();
         }), new LinearLayout.LayoutParams(0, dp(48), 1));
 
-        bar.addView(bottomNavButton(isSplitView() ? "Split View" : "Desktop",
+        bar.addView(bottomNavButton(isSplitView() ? "Split" : "Desktop",
                 activeTab == Tab.DESKTOP || isSplitView(), api != null, () -> {
             activeTab = Tab.DESKTOP;
             render();
             if (remoteEntries.length() == 0 && !remoteLoading) loadRemoteFolder();
+        }), new LinearLayout.LayoutParams(0, dp(48), 1));
+
+        int tombCount = countBackupStatus("tombstoned");
+        int missCount = countBackupStatus("missing");
+        String backupTitle = tombCount > 0 ? "Backup (!" + tombCount + ")"
+                : (missCount > 0 ? "Backup (" + missCount + ")" : "Backup");
+        bar.addView(bottomNavButton(backupTitle, activeTab == Tab.BACKUP, api != null, () -> {
+            activeTab = Tab.BACKUP;
+            render();
         }), new LinearLayout.LayoutParams(0, dp(48), 1));
 
         bar.addView(bottomNavButton("Connect", activeTab == Tab.CONNECT, true, () -> {
@@ -881,6 +994,495 @@ public final class MainActivity extends Activity {
         return pane;
     }
 
+    private LinearLayout buildBackupPane() {
+        LinearLayout pane = column();
+        pane.setPadding(dp(12), dp(10), dp(12), dp(8));
+
+        LinearLayout header = row();
+        TextView title = label("Photo Backup · Idempotent", 15, TEAL);
+        title.setTypeface(null, Typeface.BOLD);
+        header.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
+        int cached = hashCache == null ? 0 : hashCache.cachedCount();
+        header.addView(label(cached + " hashed", 12, MUTED));
+        pane.addView(header);
+
+        // Source mode selector chips
+        LinearLayout modeRow = row();
+        modeRow.setPadding(0, dp(4), 0, dp(6));
+        addSourceChip(modeRow, "Camera Roll", "camera-roll");
+        addSourceChip(modeRow, "All Media", "all-media");
+        addSourceChip(modeRow, "Folder (SAF)", "saf-folder");
+        pane.addView(modeRow);
+
+        if ("saf-folder".equals(backupSourceMode)) {
+            LinearLayout safRow = row();
+            String folderText = backupTreeUri == null
+                    ? "No backup folder picked yet"
+                    : "Folder: " + extractFolderLabel(LocalDocuments.treeRootDocumentId(backupTreeUri));
+            TextView fLabel = label(folderText, 12, MUTED);
+            fLabel.setSingleLine(true);
+            fLabel.setEllipsize(TextUtils.TruncateAt.START);
+            safRow.addView(fLabel, new LinearLayout.LayoutParams(0, -2, 1));
+            safRow.addView(compactButton("Pick Folder", this::launchBackupFolderPicker));
+            pane.addView(safRow);
+        }
+
+        int presentCount = countBackupStatus("present") + countBackupStatus("uploaded");
+        int missingCount = countBackupStatus("missing");
+        int tombstonedCount = countBackupStatus("tombstoned");
+        int trashedCount = countBackupStatus("trashed");
+        int vanishedCount = 0;
+        for (BackupEntry e : backupEntries) {
+            if ("missing".equals(e.status) && e.vanishedUnrecorded) vanishedCount++;
+        }
+
+        LinearLayout actionRow = row();
+        Button scanBtn = actionButton("Scan & Check Desktop", TEAL, BG, this::startBackupScan);
+        scanBtn.setEnabled(!transferBusy);
+        LinearLayout.LayoutParams scanLp = new LinearLayout.LayoutParams(0, -2, 1);
+        scanLp.rightMargin = dp(6);
+        actionRow.addView(scanBtn, scanLp);
+
+        Button uploadBtn = actionButton("Upload Missing (" + missingCount + ")",
+                missingCount > 0 ? GREEN : PANEL, missingCount > 0 ? BG : MUTED, this::uploadMissingBackupItems);
+        uploadBtn.setEnabled(!transferBusy && missingCount > 0);
+        actionRow.addView(uploadBtn, new LinearLayout.LayoutParams(0, -2, 1));
+        pane.addView(actionRow, marginBottom(dp(8)));
+
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout body = column();
+        scroll.addView(body);
+        pane.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+
+        LinearLayout summaryCard = card();
+        summaryCard.addView(label(backupSummary, 13, FG));
+        if (!backupEntries.isEmpty()) {
+            StringBuilder counts = new StringBuilder();
+            counts.append("Present on desktop: ").append(presentCount)
+                    .append("  ·  Missing: ").append(missingCount)
+                    .append("  ·  Deleted on desktop: ").append(tombstonedCount);
+            if (trashedCount > 0) {
+                counts.append("  ·  Trashed locally: ").append(trashedCount);
+            }
+            if (vanishedCount > 0) {
+                counts.append("\n(").append(vanishedCount)
+                        .append(" previously backed up but vanished on desktop without a tombstone — safe to re-upload)");
+            }
+            summaryCard.addView(label(counts.toString(), 12, MUTED));
+        }
+        body.addView(summaryCard, marginBottom(dp(10)));
+
+        // Deleted on Desktop (Tombstone Review Queue)
+        if (tombstonedCount > 0) {
+            LinearLayout tombCard = card();
+            LinearLayout tHeader = row();
+            TextView tTitle = label("Deleted on Desktop (" + tombstonedCount + ")", 14, AMBER);
+            tTitle.setTypeface(null, Typeface.BOLD);
+            tHeader.addView(tTitle, new LinearLayout.LayoutParams(0, -2, 1));
+
+            final List<BackupEntry> mediaTombstones = new ArrayList<>();
+            for (BackupEntry entry : backupEntries) {
+                if ("tombstoned".equals(entry.status) && entry.candidate.isMediaStore) {
+                    mediaTombstones.add(entry);
+                }
+            }
+            if (mediaTombstones.size() >= 2 && Build.VERSION.SDK_INT >= 30) {
+                Button trashAllBtn = compactButton("Trash all (" + mediaTombstones.size() + ")",
+                        () -> trashMediaStoreEntries(mediaTombstones));
+                trashAllBtn.setTextColor(RED);
+                tHeader.addView(trashAllBtn);
+            }
+            tombCard.addView(tHeader);
+            tombCard.addView(label(
+                    "Desktop recorded intentional deletion tombstones for these photos. "
+                    + "Trash them locally or Keep & Revive to unblock backup.",
+                    12, MUTED));
+
+            int rendered = 0;
+            for (final BackupEntry entry : backupEntries) {
+                if (!"tombstoned".equals(entry.status)) continue;
+                if (rendered >= 50) {
+                    tombCard.addView(label("… and " + (tombstonedCount - rendered) + " more tombstoned items", 12, MUTED));
+                    break;
+                }
+                rendered++;
+                LinearLayout itemBox = column();
+                itemBox.setBackgroundColor(CARD);
+                itemBox.setPadding(dp(10), dp(8), dp(10), dp(8));
+
+                String detail = MoverApi.formatBytes(entry.candidate.size)
+                        + " · Reason: " + (entry.tombstoneReason.isEmpty() ? "deleted" : entry.tombstoneReason)
+                        + " (" + (entry.tombstoneBy.isEmpty() ? "desktop" : entry.tombstoneBy) + ")";
+                itemBox.addView(label(entry.candidate.name + "\n" + detail, 12, FG));
+
+                LinearLayout btnRow = row();
+                Button trashBtn = compactButton("Trash locally", () -> trashSingleEntry(entry));
+                trashBtn.setTextColor(RED);
+                btnRow.addView(trashBtn);
+                Button reviveBtn = compactButton("Keep & Revive", () -> reviveBackupEntry(entry));
+                reviveBtn.setTextColor(GREEN);
+                btnRow.addView(reviveBtn);
+                itemBox.addView(btnRow);
+
+                tombCard.addView(itemBox, marginTop(dp(6)));
+            }
+            body.addView(tombCard, marginBottom(dp(10)));
+        }
+
+        // Missing items preview
+        if (missingCount > 0) {
+            LinearLayout missCard = card();
+            missCard.addView(label("Ready to Upload (" + missingCount + ")", 14, TEAL));
+            int rendered = 0;
+            for (BackupEntry entry : backupEntries) {
+                if (!"missing".equals(entry.status)) continue;
+                if (rendered >= 30) {
+                    missCard.addView(label("… and " + (missingCount - rendered) + " more missing items", 12, MUTED));
+                    break;
+                }
+                rendered++;
+                String suffix = entry.vanishedUnrecorded ? " · vanished on desktop" : "";
+                missCard.addView(label(
+                        "• " + entry.candidate.name + " (" + MoverApi.formatBytes(entry.candidate.size) + suffix + ")",
+                        12, FG));
+            }
+            body.addView(missCard, marginBottom(dp(10)));
+        }
+
+        return pane;
+    }
+
+    private void addSourceChip(LinearLayout parent, String text, final String mode) {
+        boolean active = mode.equals(backupSourceMode);
+        Button chip = compactButton(text, () -> {
+            backupSourceMode = mode;
+            connections.saveBackupSourceMode(mode);
+            render();
+        });
+        chip.setTextColor(active ? BG : FG);
+        chip.setBackgroundColor(active ? TEAL : PANEL);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, dp(34));
+        lp.rightMargin = dp(6);
+        parent.addView(chip, lp);
+    }
+
+    private int countBackupStatus(String status) {
+        int count = 0;
+        for (BackupEntry entry : backupEntries) {
+            if (status.equals(entry.status)) count++;
+        }
+        return count;
+    }
+
+    private String deviceLabel() {
+        String model = Build.MODEL == null ? "" : Build.MODEL.trim();
+        return model.isEmpty() ? "android-phone" : "android:" + model;
+    }
+
+    private boolean ensureMediaPermissionForBackup() {
+        if ("saf-folder".equals(backupSourceMode)) return true;
+        if (Build.VERSION.SDK_INT >= 33) {
+            boolean hasImg = checkSelfPermission(android.Manifest.permission.READ_MEDIA_IMAGES)
+                    == PackageManager.PERMISSION_GRANTED;
+            boolean hasVid = checkSelfPermission(android.Manifest.permission.READ_MEDIA_VIDEO)
+                    == PackageManager.PERMISSION_GRANTED;
+            if (hasImg || hasVid) return true;
+            pendingScanAfterPermission = true;
+            requestPermissions(new String[] {
+                    android.Manifest.permission.READ_MEDIA_IMAGES,
+                    android.Manifest.permission.READ_MEDIA_VIDEO
+            }, REQ_MEDIA_PERMS);
+            return false;
+        }
+        if (checkSelfPermission(android.Manifest.permission.READ_EXTERNAL_STORAGE)
+                == PackageManager.PERMISSION_GRANTED) {
+            return true;
+        }
+        pendingScanAfterPermission = true;
+        requestPermissions(new String[] { android.Manifest.permission.READ_EXTERNAL_STORAGE }, REQ_MEDIA_PERMS);
+        return false;
+    }
+
+    private void launchBackupFolderPicker() {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        startActivityForResult(intent, REQ_PICK_BACKUP_FOLDER);
+    }
+
+    private void startBackupScan() {
+        if (api == null) {
+            toast("Connect to desktop first.");
+            return;
+        }
+        if (transferBusy) {
+            toast("Wait for the current transfer or scan to finish.");
+            return;
+        }
+        if ("saf-folder".equals(backupSourceMode)) {
+            if (backupTreeUri == null) {
+                launchBackupFolderPicker();
+                return;
+            }
+        } else if (!ensureMediaPermissionForBackup()) {
+            return;
+        }
+
+        final MoverApi client = api;
+        final String mode = backupSourceMode;
+        final Uri safTree = backupTreeUri;
+        transferBusy = true;
+        transferCancel = new AtomicBoolean(false);
+        final AtomicBoolean cancelFlag = transferCancel;
+        setTransferProgress("Scanning phone media…", mode, -1);
+
+        transferExec.execute(() -> {
+            try {
+                List<LocalDocuments.BackupCandidate> candidates = "saf-folder".equals(mode)
+                        ? LocalDocuments.scanTreeRecursive(getContentResolver(), safTree, 5000)
+                        : LocalDocuments.scanMediaStore(getContentResolver(), "camera-roll".equals(mode));
+
+                final List<BackupEntry> entries = new ArrayList<>(candidates.size());
+                int cacheHits = 0;
+                int hashedNow = 0;
+                for (int i = 0; i < candidates.size(); i++) {
+                    if (cancelFlag.get()) throw new IOException("Scan cancelled.");
+                    LocalDocuments.BackupCandidate c = candidates.get(i);
+                    BackupEntry entry = new BackupEntry(c);
+                    MediaPayloadHash.HashBundle cached = hashCache.lookup(c.cacheKey, c.size, c.modifiedKey);
+                    if (cached != null) {
+                        entry.hashes = cached;
+                        cacheHits++;
+                    } else {
+                        final int idx = i + 1;
+                        final int total = candidates.size();
+                        postProgress("Hashing " + idx + "/" + total + ": " + c.name,
+                                MoverApi.formatBytes(c.size),
+                                (idx * 100) / Math.max(1, total));
+                        try (InputStream in = getContentResolver().openInputStream(c.uri)) {
+                            if (in == null) continue;
+                            MediaPayloadHash.HashBundle bundle = MediaPayloadHash.computeStream(in, c.size, null, cancelFlag);
+                            hashCache.put(c.cacheKey, c.size, c.modifiedKey, bundle);
+                            entry.hashes = bundle;
+                            hashedNow++;
+                        }
+                    }
+                    entries.add(entry);
+                }
+
+                // Batch check against desktop (200 items per HTTP request).
+                final int batchSize = 200;
+                for (int start = 0; start < entries.size(); start += batchSize) {
+                    if (cancelFlag.get()) throw new IOException("Scan cancelled.");
+                    int end = Math.min(entries.size(), start + batchSize);
+                    postProgress("Checking desktop (" + end + "/" + entries.size() + ")",
+                            "Comparing SHA-256 & JPEG payload hashes…",
+                            (end * 100) / Math.max(1, entries.size()));
+                    JSONArray batchItems = new JSONArray();
+                    for (int j = start; j < end; j++) {
+                        BackupEntry entry = entries.get(j);
+                        JSONObject itemObj = new JSONObject();
+                        itemObj.put("client_id", String.valueOf(j));
+                        itemObj.put("file_sha256", entry.hashes.fileSha256);
+                        itemObj.put("media_payload_hash", entry.hashes.mediaPayloadHash);
+                        itemObj.put("size_bytes", entry.candidate.size);
+                        itemObj.put("filename", entry.candidate.name);
+                        batchItems.put(itemObj);
+                    }
+                    JSONObject resp = client.checkBackupBatch(batchItems);
+                    JSONArray results = resp.optJSONArray("results");
+                    if (results != null) {
+                        for (int r = 0; r < results.length(); r++) {
+                            JSONObject res = results.optJSONObject(r);
+                            if (res == null) continue;
+                            int idx = Integer.parseInt(res.optString("client_id", "-1"));
+                            if (idx < 0 || idx >= entries.size()) continue;
+                            BackupEntry entry = entries.get(idx);
+                            entry.status = res.optString("status", "missing");
+                            entry.existingPath = res.optString("existing_path", "");
+                            entry.vanishedUnrecorded = res.optBoolean("vanished_unrecorded", false);
+                            entry.lastKnownPath = res.optString("last_known_path", "");
+                            entry.tombstoneId = res.optString("tombstone_id", "");
+                            entry.tombstoneReason = res.optString("tombstone_reason", "");
+                            entry.tombstoneBy = res.optString("tombstone_by", "");
+                        }
+                    }
+                }
+
+                final int finalHits = cacheHits;
+                final int finalHashed = hashedNow;
+                runOnUiThread(() -> {
+                    transferBusy = false;
+                    backupEntries = entries;
+                    backupSummary = "Checked " + entries.size() + " files (" + finalHits + " cached, "
+                            + finalHashed + " newly hashed).";
+                    render();
+                });
+            } catch (Exception ex) {
+                runOnUiThread(() -> {
+                    transferBusy = false;
+                    backupSummary = "Scan failed: " + describeError(ex);
+                    toast(backupSummary);
+                    render();
+                });
+            }
+        });
+    }
+
+    private void uploadMissingBackupItems() {
+        if (api == null || transferBusy) return;
+        final List<BackupEntry> toUpload = new ArrayList<>();
+        for (BackupEntry entry : backupEntries) {
+            if ("missing".equals(entry.status) && entry.hashes != null) {
+                toUpload.add(entry);
+            }
+        }
+        if (toUpload.isEmpty()) {
+            toast("Everything is already backed up.");
+            return;
+        }
+        final MoverApi client = api;
+        final String devId = deviceLabel();
+        transferBusy = true;
+        transferCancel = new AtomicBoolean(false);
+        final AtomicBoolean cancelFlag = transferCancel;
+        setTransferProgress("Backing up " + toUpload.size() + " items…", "", 0);
+
+        transferExec.execute(() -> {
+            int uploaded = 0;
+            int tombstoned = 0;
+            int failed = 0;
+            for (int i = 0; i < toUpload.size(); i++) {
+                if (cancelFlag.get()) break;
+                final BackupEntry entry = toUpload.get(i);
+                final String prefix = "[" + (i + 1) + "/" + toUpload.size() + "] ";
+                postProgress(prefix + "Uploading " + entry.candidate.name,
+                        MoverApi.formatBytes(entry.candidate.size), 0);
+                try (InputStream in = getContentResolver().openInputStream(entry.candidate.uri)) {
+                    if (in == null) throw new IOException("Could not open phone media.");
+                    JSONObject receipt = client.upload(
+                            entry.candidate.name,
+                            entry.candidate.size,
+                            entry.hashes.fileSha256,
+                            entry.hashes.mediaPayloadHash,
+                            devId,
+                            in,
+                            (done, total) -> postProgress(prefix + "Uploading " + entry.candidate.name,
+                                    MoverApi.formatBytes(done) + (total > 0 ? " / " + MoverApi.formatBytes(total) : ""),
+                                    total > 0 ? (int) ((done * 100L) / total) : -1),
+                            cancelFlag);
+                    entry.status = "uploaded";
+                    entry.existingPath = receipt.optString("saved_name", entry.candidate.name);
+                    uploaded++;
+                    appendLog("BACKUP OK · " + entry.existingPath + " (" + MoverApi.formatBytes(entry.candidate.size) + ")");
+                } catch (MoverApi.TombstonedException tex) {
+                    entry.status = "tombstoned";
+                    entry.tombstoneId = tex.tombstoneId;
+                    entry.tombstoneReason = tex.reason;
+                    entry.tombstoneBy = tex.initiatedBy;
+                    tombstoned++;
+                    appendLog("TOMBSTONED · " + entry.candidate.name + " (" + tex.reason + ")");
+                } catch (Exception ex) {
+                    failed++;
+                    appendLog("ERR BACKUP · " + entry.candidate.name + ": " + describeError(ex));
+                }
+            }
+            final int u = uploaded;
+            final int t = tombstoned;
+            final int f = failed;
+            runOnUiThread(() -> {
+                transferBusy = false;
+                backupSummary = "Backup finished: " + u + " uploaded"
+                        + (t > 0 ? ", " + t + " tombstoned" : "")
+                        + (f > 0 ? ", " + f + " failed" : "") + ".";
+                toast(backupSummary);
+                render();
+                if ("inbox".equals(remoteRootId)) loadRemoteFolder();
+            });
+        });
+    }
+
+    private void trashSingleEntry(final BackupEntry entry) {
+        if (entry.candidate.isMediaStore) {
+            List<BackupEntry> one = new ArrayList<>();
+            one.add(entry);
+            trashMediaStoreEntries(one);
+            return;
+        }
+        if (!entry.candidate.canDelete) {
+            toast("This folder grant is read-only. Re-pick the folder to allow deleting.");
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Delete local copy?")
+                .setMessage(entry.candidate.name + "\n\nDeleted on desktop (" + entry.tombstoneReason
+                        + "). Permanently delete this file from the selected SAF folder?")
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Delete", (d, w) -> transferExec.execute(() -> {
+                    boolean deleted = false;
+                    try {
+                        deleted = DocumentsContract.deleteDocument(getContentResolver(), entry.candidate.uri);
+                    } catch (Exception ignored) {
+                        deleted = false;
+                    }
+                    final boolean ok = deleted;
+                    runOnUiThread(() -> {
+                        if (ok) {
+                            entry.status = "trashed";
+                            toast("Deleted " + entry.candidate.name);
+                        } else {
+                            toast("Could not delete " + entry.candidate.name);
+                        }
+                        render();
+                    });
+                }))
+                .show();
+    }
+
+    private void trashMediaStoreEntries(List<BackupEntry> entries) {
+        if (entries.isEmpty()) return;
+        if (Build.VERSION.SDK_INT >= 30) {
+            List<Uri> uris = new ArrayList<>(entries.size());
+            for (BackupEntry e : entries) {
+                uris.add(e.candidate.uri);
+            }
+            try {
+                PendingIntent pi = MediaStore.createTrashRequest(getContentResolver(), uris, true);
+                pendingTrashEntries = new ArrayList<>(entries);
+                startIntentSenderForResult(pi.getIntentSender(), REQ_TRASH_MEDIA, null, 0, 0, 0);
+            } catch (IntentSender.SendIntentException ex) {
+                pendingTrashEntries.clear();
+                toast("Could not open Android Trash confirmation: " + ex.getMessage());
+            } catch (Exception ex) {
+                pendingTrashEntries.clear();
+                toast("Trash request unavailable: " + ex.getMessage());
+            }
+        } else {
+            toast("MediaStore trash requires Android 11+ (API 30).");
+        }
+    }
+
+    private void reviveBackupEntry(final BackupEntry entry) {
+        if (api == null || entry.tombstoneId == null || entry.tombstoneId.isEmpty()) return;
+        final MoverApi client = api;
+        final String devId = deviceLabel();
+        transferExec.execute(() -> {
+            try {
+                client.reviveTombstone(entry.tombstoneId, devId, "keep-from-phone");
+                runOnUiThread(() -> {
+                    entry.status = "missing";
+                    entry.tombstoneId = "";
+                    entry.tombstoneReason = "";
+                    toast("Revived " + entry.candidate.name + " — ready to keep or re-upload.");
+                    render();
+                });
+            } catch (Exception ex) {
+                runOnUiThread(() -> toast("Revive failed: " + describeError(ex)));
+            }
+        });
+    }
+
     private void navigateRemoteUp() {
         if (remotePath.isEmpty()) return;
         int slash = remotePath.lastIndexOf('/');
@@ -983,11 +1585,11 @@ public final class MainActivity extends Activity {
                 final LocalDocuments.LocalItem item = items.get(i);
                 final String prefix = items.size() > 1 ? "[" + (i + 1) + "/" + items.size() + "] " : "";
                 try {
-                    postProgress(prefix + "Hashing " + item.name, "Computing SHA-256…", 0);
-                    final String sha256;
+                    postProgress(prefix + "Hashing " + item.name, "Computing SHA-256 & payload hash…", 0);
+                    final MediaPayloadHash.HashBundle hashes;
                     try (InputStream hashStream = getContentResolver().openInputStream(item.uri)) {
                         if (hashStream == null) throw new IOException("Could not open phone file.");
-                        sha256 = MoverApi.computeSha256(hashStream, item.size,
+                        hashes = MediaPayloadHash.computeStream(hashStream, item.size,
                                 (done, total) -> postProgress(prefix + "Hashing " + item.name,
                                         MoverApi.formatBytes(done) + (total > 0 ? " / " + MoverApi.formatBytes(total) : ""),
                                         total > 0 ? (int) ((done * 100L) / total) : -1),
@@ -997,7 +1599,8 @@ public final class MainActivity extends Activity {
                     final JSONObject receipt;
                     try (InputStream uploadStream = getContentResolver().openInputStream(item.uri)) {
                         if (uploadStream == null) throw new IOException("Could not reopen phone file.");
-                        receipt = client.upload(item.name, item.size, sha256, uploadStream,
+                        receipt = client.upload(item.name, item.size, hashes.fileSha256,
+                                hashes.mediaPayloadHash, deviceLabel(), uploadStream,
                                 (done, total) -> postProgress(prefix + "Uploading " + item.name,
                                         MoverApi.formatBytes(done) + (total > 0 ? " / " + MoverApi.formatBytes(total) : ""),
                                         total > 0 ? (int) ((done * 100L) / total) : -1),
@@ -1005,10 +1608,12 @@ public final class MainActivity extends Activity {
                     }
                     String savedName = receipt.optString("saved_name", item.name);
                     long bytes = receipt.optLong("bytes", item.size);
-                    String digest = receipt.optString("sha256", sha256);
+                    String digest = receipt.optString("sha256", hashes.fileSha256);
                     String shortSha = digest.length() >= 10 ? digest.substring(0, 10) : digest;
                     appendLog("PUSH OK · " + savedName + " (" + MoverApi.formatBytes(bytes) + " · sha256:" + shortSha + ")");
                     succeeded++;
+                } catch (MoverApi.TombstonedException tex) {
+                    appendLog("TOMBSTONED · " + item.name + ": " + tex.reason + " (use Backup tab to revive)");
                 } catch (Exception ex) {
                     appendLog("ERR PUSH · " + item.name + ": " + describeError(ex));
                 }

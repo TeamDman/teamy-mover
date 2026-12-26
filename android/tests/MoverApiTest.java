@@ -1,7 +1,10 @@
 package app.teamy.mover;
 
+import java.io.ByteArrayOutputStream;
+import java.nio.charset.StandardCharsets;
+
 public final class MoverApiTest {
-    public static void main(String[] args) {
+    public static void main(String[] args) throws Exception {
         String token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         String[] parsed = MoverApi.parseConnectionString(
                 "teamy-mover:v1 https://desktop.tailnet.ts.net:8444 " + token);
@@ -16,7 +19,85 @@ public final class MoverApiTest {
         assertEquals("meta%20export%2B1.zip", MoverApi.percentEncode("meta export+1.zip"), "percentEncode");
         assertEquals("1.50 MiB", MoverApi.formatBytes(1572864L), "formatBytes MiB");
         assertEquals("512 B", MoverApi.formatBytes(512L), "formatBytes B");
+
+        testJpegPayloadHashMatchesRust();
         System.out.println("MoverApiTest passed.");
+    }
+
+    private static void testJpegPayloadHashMatchesRust() throws Exception {
+        byte[] bare = syntheticJpeg();
+        byte[] tagged = syntheticJpeg(
+                makeSegment(0xe0, "JFIF\0\u0001\u0001\0\0\u0001\0\u0001\0\0".getBytes(StandardCharsets.ISO_8859_1)),
+                makeSegment(0xe1, "http://ns.adobe.com/xap/1.0/\0<dc:subject>vacation;sunset</dc:subject>".getBytes(StandardCharsets.UTF_8)),
+                makeSegment(0xea, new byte[] { 0x1c, (byte) 0xea, 0x00, 0x00, 0x00, 0x08 }),
+                makeSegment(0xed, "Photoshop 3.0\0tag-data".getBytes(StandardCharsets.UTF_8)),
+                makeSegment(0xfe, "tagged on desktop".getBytes(StandardCharsets.UTF_8))
+        );
+
+        MediaPayloadHash.HashBundle bareBundle = MediaPayloadHash.computeBytes(bare);
+        MediaPayloadHash.HashBundle taggedBundle = MediaPayloadHash.computeBytes(tagged);
+
+        if (!bareBundle.jpegPayload || !taggedBundle.jpegPayload) {
+            throw new AssertionError("Expected jpegPayload=true for valid JPEGs");
+        }
+        if (bareBundle.fileSha256.equals(taggedBundle.fileSha256)) {
+            throw new AssertionError("Expected raw file SHA-256 to change when metadata segments are added");
+        }
+        assertEquals(bareBundle.mediaPayloadHash, taggedBundle.mediaPayloadHash, "jpeg media_payload_hash stability");
+        assertEquals(bareBundle.fileSha256, bareBundle.mediaPayloadHash, "bare jpeg media hash equals raw sha");
+        // Cross-language vector shared with src/backup/file_hash_bundle.rs
+        assertEquals(
+                "4dbb2d6b3721cf449ca6ddfc3c064e5ce197ebc5bc2dd0e7ae10d9f71b8b86e8",
+                taggedBundle.mediaPayloadHash,
+                "cross-language Rust/Java JPEG payload hash");
+
+        // 1-byte streaming stress test
+        MediaPayloadHash streamHasher = new MediaPayloadHash();
+        for (byte b : tagged) {
+            streamHasher.update(new byte[] { b }, 0, 1);
+        }
+        MediaPayloadHash.HashBundle streamed = streamHasher.finish();
+        assertEquals(taggedBundle.fileSha256, streamed.fileSha256, "1-byte stream fileSha256");
+        assertEquals(taggedBundle.mediaPayloadHash, streamed.mediaPayloadHash, "1-byte stream mediaPayloadHash");
+
+        // Non-JPEG falls back to raw file SHA-256
+        byte[] png = new byte[] { (byte) 0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 1, 2, 3 };
+        MediaPayloadHash.HashBundle pngBundle = MediaPayloadHash.computeBytes(png);
+        if (pngBundle.jpegPayload) {
+            throw new AssertionError("Non-JPEG must not report jpegPayload=true");
+        }
+        assertEquals(pngBundle.fileSha256, pngBundle.mediaPayloadHash, "non-jpeg fallback");
+    }
+
+    private static byte[] syntheticJpeg(byte[]... extraSegments) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        out.write(0xff);
+        out.write(0xd8);
+        for (byte[] seg : extraSegments) {
+            out.write(seg, 0, seg.length);
+        }
+        byte[] dqt = new byte[] { (byte) 0xff, (byte) 0xdb, 0x00, 0x06, 0x00, 0x10, 0x11, 0x12 };
+        byte[] sof0 = new byte[] { (byte) 0xff, (byte) 0xc0, 0x00, 0x08, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01 };
+        byte[] sos = new byte[] { (byte) 0xff, (byte) 0xda, 0x00, 0x04, 0x01, 0x00 };
+        byte[] scan = new byte[] { 0x12, 0x34, (byte) 0xff, 0x00, 0x56, (byte) 0xff, (byte) 0xd0, 0x78, (byte) 0x9a };
+        byte[] eoi = new byte[] { (byte) 0xff, (byte) 0xd9 };
+        out.write(dqt, 0, dqt.length);
+        out.write(sof0, 0, sof0.length);
+        out.write(sos, 0, sos.length);
+        out.write(scan, 0, scan.length);
+        out.write(eoi, 0, eoi.length);
+        return out.toByteArray();
+    }
+
+    private static byte[] makeSegment(int marker, byte[] payload) {
+        int len = payload.length + 2;
+        byte[] out = new byte[payload.length + 4];
+        out[0] = (byte) 0xff;
+        out[1] = (byte) marker;
+        out[2] = (byte) ((len >>> 8) & 0xff);
+        out[3] = (byte) (len & 0xff);
+        System.arraycopy(payload, 0, out, 4, payload.length);
+        return out;
     }
 
     private static void assertEquals(String expected, String actual, String label) {

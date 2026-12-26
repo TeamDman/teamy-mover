@@ -1,6 +1,7 @@
 package app.teamy.mover;
 
 import android.content.ContentResolver;
+import android.content.ContentUris;
 import android.content.ContentValues;
 import android.content.Context;
 import android.database.Cursor;
@@ -14,13 +15,15 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.Deque;
 import java.util.List;
 import java.util.Locale;
 
-/** Zero-broad-permission Android file helpers backed by Storage Access Framework and MediaStore. */
+/** Android file helpers backed by Storage Access Framework and MediaStore. */
 final class LocalDocuments {
     static final class LocalItem {
         final Uri uri;
@@ -35,6 +38,36 @@ final class LocalDocuments {
             this.name = name;
             this.isDir = isDir;
             this.size = size;
+        }
+    }
+
+    static final class BackupCandidate {
+        final String cacheKey;
+        final Uri uri;
+        final String name;
+        final String folderLabel;
+        final long size;
+        final long modifiedKey;
+        final boolean isMediaStore;
+        final boolean canDelete;
+
+        BackupCandidate(
+                String cacheKey,
+                Uri uri,
+                String name,
+                String folderLabel,
+                long size,
+                long modifiedKey,
+                boolean isMediaStore,
+                boolean canDelete) {
+            this.cacheKey = cacheKey;
+            this.uri = uri;
+            this.name = name;
+            this.folderLabel = folderLabel;
+            this.size = size;
+            this.modifiedKey = modifiedKey;
+            this.isMediaStore = isMediaStore;
+            this.canDelete = canDelete;
         }
     }
 
@@ -119,6 +152,123 @@ final class LocalDocuments {
             }
         });
         return items;
+    }
+
+    static List<BackupCandidate> scanMediaStore(ContentResolver resolver, boolean cameraOnly) {
+        List<BackupCandidate> results = new ArrayList<>();
+        queryMediaCollection(resolver, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "img", cameraOnly, results);
+        queryMediaCollection(resolver, MediaStore.Video.Media.EXTERNAL_CONTENT_URI, "vid", cameraOnly, results);
+        Collections.sort(results, new Comparator<BackupCandidate>() {
+            @Override
+            public int compare(BackupCandidate a, BackupCandidate b) {
+                return Long.compare(b.modifiedKey, a.modifiedKey);
+            }
+        });
+        return results;
+    }
+
+    private static void queryMediaCollection(
+            ContentResolver resolver,
+            Uri collection,
+            String kindPrefix,
+            boolean cameraOnly,
+            List<BackupCandidate> out) {
+        List<String> cols = new ArrayList<>();
+        cols.add(MediaStore.MediaColumns._ID);
+        cols.add(MediaStore.MediaColumns.DISPLAY_NAME);
+        cols.add(MediaStore.MediaColumns.SIZE);
+        cols.add(MediaStore.MediaColumns.DATE_MODIFIED);
+        if (Build.VERSION.SDK_INT >= 29) {
+            cols.add(MediaStore.MediaColumns.RELATIVE_PATH);
+        }
+        String selection = null;
+        String[] selectionArgs = null;
+        if (cameraOnly && Build.VERSION.SDK_INT >= 29) {
+            selection = MediaStore.MediaColumns.RELATIVE_PATH + " LIKE ?";
+            selectionArgs = new String[] { "DCIM/Camera%" };
+        }
+        try (Cursor cursor = resolver.query(
+                collection,
+                cols.toArray(new String[0]),
+                selection,
+                selectionArgs,
+                MediaStore.MediaColumns.DATE_MODIFIED + " DESC")) {
+            if (cursor == null) return;
+            while (cursor.moveToNext()) {
+                long id = cursor.getLong(0);
+                String name = cursor.getString(1);
+                long size = cursor.isNull(2) ? -1L : cursor.getLong(2);
+                long modifiedSec = cursor.isNull(3) ? 0L : cursor.getLong(3);
+                String relPath = (cols.size() > 4 && !cursor.isNull(4)) ? cursor.getString(4) : "MediaStore";
+                if (name == null || name.isEmpty() || size <= 0) continue;
+                Uri itemUri = ContentUris.withAppendedId(collection, id);
+                out.add(new BackupCandidate(
+                        "media:" + kindPrefix + ":" + id,
+                        itemUri,
+                        name,
+                        relPath == null ? "MediaStore" : relPath,
+                        size,
+                        modifiedSec,
+                        true,
+                        true));
+            }
+        }
+    }
+
+    static List<BackupCandidate> scanTreeRecursive(ContentResolver resolver, Uri treeUri, int maxFiles) {
+        List<BackupCandidate> results = new ArrayList<>();
+        String rootDocId = DocumentsContract.getTreeDocumentId(treeUri);
+        Deque<String[]> queue = new ArrayDeque<>();
+        queue.add(new String[] { rootDocId, "" });
+        String[] projection = new String[] {
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_MIME_TYPE,
+                DocumentsContract.Document.COLUMN_SIZE,
+                DocumentsContract.Document.COLUMN_LAST_MODIFIED,
+                DocumentsContract.Document.COLUMN_FLAGS
+        };
+        while (!queue.isEmpty() && results.size() < maxFiles) {
+            String[] pair = queue.poll();
+            String parentDocId = pair[0];
+            String relFolder = pair[1];
+            Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId);
+            try (Cursor cursor = resolver.query(childrenUri, projection, null, null, null)) {
+                if (cursor == null) continue;
+                while (cursor.moveToNext() && results.size() < maxFiles) {
+                    String docId = cursor.getString(0);
+                    String name = cursor.getString(1);
+                    String mime = cursor.getString(2);
+                    long size = cursor.isNull(3) ? -1L : cursor.getLong(3);
+                    long modifiedMs = cursor.isNull(4) ? 0L : cursor.getLong(4);
+                    int flags = cursor.isNull(5) ? 0 : cursor.getInt(5);
+                    if (docId == null || name == null || name.isEmpty()) continue;
+                    if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
+                        String nextFolder = relFolder.isEmpty() ? name : relFolder + "/" + name;
+                        queue.add(new String[] { docId, nextFolder });
+                    } else if (size > 0) {
+                        Uri docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId);
+                        boolean canDelete = (flags & DocumentsContract.Document.FLAG_SUPPORTS_DELETE) != 0;
+                        results.add(new BackupCandidate(
+                                "saf:" + docUri.toString(),
+                                docUri,
+                                name,
+                                relFolder.isEmpty() ? "Folder" : relFolder,
+                                size,
+                                modifiedMs,
+                                false,
+                                canDelete));
+                    }
+                }
+            }
+        }
+        Collections.sort(results, new Comparator<BackupCandidate>() {
+            @Override
+            public int compare(BackupCandidate a, BackupCandidate b) {
+                return Long.compare(b.modifiedKey, a.modifiedKey);
+            }
+        });
+        return results;
     }
 
     static DownloadTarget openDownloadDestination(Context context, String filename) throws IOException {

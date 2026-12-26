@@ -10,6 +10,7 @@ import java.security.MessageDigest;
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
 import javax.net.ssl.HttpsURLConnection;
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 /** Authenticated HTTPS client for `teamy-mover serve` exposed over Tailscale Serve. */
@@ -29,6 +30,22 @@ final class MoverApi {
         DownloadResult(long bytes, String sha256) {
             this.bytes = bytes;
             this.sha256 = sha256;
+        }
+    }
+
+    /** Thrown when desktop refuses an upload with HTTP 409 because of an active tombstone. */
+    static final class TombstonedException extends IOException {
+        final String tombstoneId;
+        final String reason;
+        final String initiatedBy;
+        final long createdAtMs;
+
+        TombstonedException(String message, String tombstoneId, String reason, String initiatedBy, long createdAtMs) {
+            super(message);
+            this.tombstoneId = tombstoneId;
+            this.reason = reason;
+            this.initiatedBy = initiatedBy;
+            this.createdAtMs = createdAtMs;
         }
     }
 
@@ -147,10 +164,60 @@ final class MoverApi {
         return getJson(query);
     }
 
+    JSONObject checkBackupBatch(JSONArray items) throws Exception {
+        JSONObject req = new JSONObject();
+        req.put("version", 1);
+        req.put("items", items);
+        return postJson("/v1/backup/check", req, 200);
+    }
+
+    JSONObject listTombstones(long sinceMs) throws Exception {
+        return getJson("/v1/backup/tombstones?since=" + sinceMs);
+    }
+
+    JSONObject createTombstone(
+            String fileSha256,
+            String mediaPayloadHash,
+            String initiatedBy,
+            String scope,
+            String reason) throws Exception {
+        JSONObject req = new JSONObject();
+        req.put("version", 1);
+        if (fileSha256 != null && !fileSha256.isEmpty()) {
+            req.put("file_sha256", fileSha256);
+        }
+        req.put("media_payload_hash", mediaPayloadHash);
+        req.put("initiated_by", initiatedBy);
+        req.put("scope", scope == null ? "forget-everywhere" : scope);
+        req.put("reason", reason);
+        return postJson("/v1/backup/tombstones", req, 201);
+    }
+
+    JSONObject reviveTombstone(String tombstoneId, String initiatedBy, String reason) throws Exception {
+        JSONObject req = new JSONObject();
+        req.put("version", 1);
+        req.put("tombstone_id", tombstoneId);
+        req.put("initiated_by", initiatedBy);
+        req.put("reason", reason);
+        return postJson("/v1/backup/revive", req, 200);
+    }
+
     JSONObject upload(
             String filename,
             long totalBytes,
             String sha256Hex,
+            InputStream source,
+            ProgressListener listener,
+            AtomicBoolean cancelled) throws Exception {
+        return upload(filename, totalBytes, sha256Hex, null, null, source, listener, cancelled);
+    }
+
+    JSONObject upload(
+            String filename,
+            long totalBytes,
+            String sha256Hex,
+            String mediaPayloadSha256Hex,
+            String deviceId,
             InputStream source,
             ProgressListener listener,
             AtomicBoolean cancelled) throws Exception {
@@ -160,6 +227,12 @@ final class MoverApi {
         conn.setRequestProperty("Content-Type", "application/octet-stream");
         if (sha256Hex != null && sha256Hex.matches("[0-9A-Fa-f]{64}")) {
             conn.setRequestProperty("X-Content-Sha256", sha256Hex);
+        }
+        if (mediaPayloadSha256Hex != null && mediaPayloadSha256Hex.matches("[0-9A-Fa-f]{64}")) {
+            conn.setRequestProperty("X-Media-Payload-Sha256", mediaPayloadSha256Hex);
+        }
+        if (deviceId != null && !deviceId.trim().isEmpty()) {
+            conn.setRequestProperty("X-Device-Id", deviceId.trim());
         }
         if (totalBytes >= 0) {
             conn.setFixedLengthStreamingMode(totalBytes);
@@ -190,6 +263,9 @@ final class MoverApi {
             }
             int code = conn.getResponseCode();
             if (code == 401 || code == 403) throw new IOException("Desktop rejected the transfer token.");
+            if (code == 409) {
+                throw parseTombstoneConflict(conn);
+            }
             if (code != 200 && code != 201) {
                 throw new IOException(readServerError(conn, code));
             }
@@ -259,6 +335,29 @@ final class MoverApi {
         }
     }
 
+    private JSONObject postJson(String path, JSONObject payload, int expectedCode) throws Exception {
+        byte[] bodyBytes = payload.toString().getBytes(StandardCharsets.UTF_8);
+        HttpsURLConnection conn = open(path, "POST", 10000, 30000);
+        conn.setDoOutput(true);
+        conn.setRequestProperty("Accept", "application/json");
+        conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+        conn.setFixedLengthStreamingMode(bodyBytes.length);
+        try {
+            try (OutputStream out = conn.getOutputStream()) {
+                out.write(bodyBytes);
+                out.flush();
+            }
+            int code = conn.getResponseCode();
+            if (code == 401 || code == 403) throw new IOException("Desktop rejected the transfer token.");
+            if (code != expectedCode && code != 200 && code != 201) {
+                throw new IOException(readServerError(conn, code));
+            }
+            return readJsonBody(conn.getInputStream());
+        } finally {
+            conn.disconnect();
+        }
+    }
+
     private HttpsURLConnection open(String path, String method, int connectMs, int readMs) throws IOException {
         HttpsURLConnection conn = (HttpsURLConnection) origin.resolve(path).toURL().openConnection();
         conn.setRequestMethod(method);
@@ -268,6 +367,29 @@ final class MoverApi {
         conn.setUseCaches(false);
         conn.setRequestProperty("Authorization", "Bearer " + token);
         return conn;
+    }
+
+    private static TombstonedException parseTombstoneConflict(HttpsURLConnection conn) {
+        InputStream err = conn.getErrorStream();
+        if (err != null) {
+            try {
+                JSONObject obj = readJsonBody(err);
+                String msg = obj.optString("error", "Deleted on desktop.");
+                JSONObject tomb = obj.optJSONObject("tombstone");
+                if (tomb != null) {
+                    return new TombstonedException(
+                            msg,
+                            tomb.optString("tombstone_id", ""),
+                            tomb.optString("reason", "deleted"),
+                            tomb.optString("initiated_by", "desktop"),
+                            tomb.optLong("created_at_unix_ms", 0L));
+                }
+                return new TombstonedException(msg, "", "deleted", "desktop", 0L);
+            } catch (Exception ignored) {
+                // Fall back to generic conflict message.
+            }
+        }
+        return new TombstonedException("Desktop refused upload: deleted by tombstone.", "", "deleted", "desktop", 0L);
     }
 
     private static JSONObject readJsonBody(InputStream stream) throws Exception {

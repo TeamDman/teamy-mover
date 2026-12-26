@@ -21,6 +21,8 @@ final class ConnectionStore {
     private static final String SEALED = "sealed";
     private static final String IV = "iv";
     private static final String LOCAL_TREE = "local_tree_uri";
+    private static final String BACKUP_TREE = "backup_tree_uri";
+    private static final String BACKUP_MODE = "backup_source_mode";
     private static final String ALIAS = "app.teamy.mover.transfer-credential.v1";
     private static final String TRANSFORMATION = "AES/GCM/NoPadding";
 
@@ -46,6 +48,22 @@ final class ConnectionStore {
 
     void saveLocalTreeUri(String uri) {
         preferences.edit().putString(LOCAL_TREE, uri == null ? "" : uri).commit();
+    }
+
+    String backupTreeUri() {
+        return preferences.getString(BACKUP_TREE, "");
+    }
+
+    void saveBackupTreeUri(String uri) {
+        preferences.edit().putString(BACKUP_TREE, uri == null ? "" : uri).commit();
+    }
+
+    String backupSourceMode() {
+        return preferences.getString(BACKUP_MODE, "camera-roll");
+    }
+
+    void saveBackupSourceMode(String mode) {
+        preferences.edit().putString(BACKUP_MODE, mode == null ? "camera-roll" : mode).commit();
     }
 
     String token(String origin) {
