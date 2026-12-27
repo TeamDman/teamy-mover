@@ -1,9 +1,10 @@
 use crate::cli::output::CliOutput;
 use crate::clipboard::SharedClipboardStore;
+use crate::mobile_serve::LiveMobileServerConfig;
 use crate::mobile_serve::MobileServerConfig;
 use crate::mobile_serve::ServeProfileConfig;
 use crate::mobile_serve::run_mobile_http_server;
-use crate::mobile_serve::serve_on_listener_with_clipboard;
+use crate::mobile_serve::serve_on_listener_with_live_state;
 use crate::ui_egui::ClipboardServerInfo;
 use crate::ui_egui::run_clipboard_window;
 use arbitrary::Arbitrary;
@@ -102,17 +103,58 @@ impl ServeArgs {
     /// # Errors
     /// Returns an error if configuration, binding, or the desktop window fails.
     pub fn invoke_with_ui(self, cancellation: &CancellationScope) -> eyre::Result<CliOutput> {
-        let (config, configured_origin) = self.resolve_runtime_config()?;
-        run_server_with_clipboard_window(config, configured_origin, false, cancellation)?;
+        let config_path = self
+            .config_file
+            .as_deref()
+            .map_or_else(ServeProfileConfig::default_path, PathBuf::from);
+        let saved_profile = ServeProfileConfig::load_or_default(&config_path)?;
+        let active_token_file = self
+            .token_file
+            .as_deref()
+            .map_or_else(|| saved_profile.resolve_token_file(), PathBuf::from);
+        let extra_cli_read_dirs = self.read_dir.clone();
+        let include_saved_shares = !self.no_saved_shares;
+        let (config, configured_origin) = saved_profile.build_mobile_server_config(
+            self.inbox_dir.as_deref(),
+            &self.read_dir,
+            include_saved_shares,
+            self.token_file.as_deref(),
+            self.port,
+            self.max_upload_mib,
+            self.title,
+            self.ledger_file.as_deref(),
+            self.tailscale_origin.as_deref(),
+        )?;
+        run_server_with_clipboard_window(
+            config,
+            configured_origin,
+            config_path,
+            saved_profile,
+            active_token_file,
+            extra_cli_read_dirs,
+            include_saved_shares,
+            false,
+            cancellation,
+        )?;
         Ok(CliOutput::none(None))
     }
 }
 
 /// Bind the loopback server on a background multi-thread Tokio runtime and run the desktop `egui`
-/// clipboard-sharing window on the main OS thread, sharing the same live [`SharedClipboardStore`].
+/// window on the main OS thread, sharing a hot-reloadable [`LiveMobileServerConfig`] and live
+/// [`SharedClipboardStore`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Explicit launch parameters avoid introducing a convenience-only Options parameter bag"
+)]
 pub(crate) fn run_server_with_clipboard_window(
     config: MobileServerConfig,
     configured_tailscale_origin: Option<String>,
+    config_path: PathBuf,
+    saved_profile: ServeProfileConfig,
+    active_token_file: PathBuf,
+    extra_cli_read_dirs: Vec<String>,
+    include_saved_shares: bool,
     standalone_mode: bool,
     cancellation: &CancellationScope,
 ) -> eyre::Result<()> {
@@ -138,10 +180,10 @@ pub(crate) fn run_server_with_clipboard_window(
         inbox = %config.inbox().path().display(),
         roots = config.roots().len(),
         standalone = standalone_mode,
-        "Teamy Mover server listening on loopback with desktop clipboard window"
+        "Teamy Mover server listening on loopback with desktop window"
     );
 
-    let config = Arc::new(config);
+    let live_config = LiveMobileServerConfig::open(Arc::new(config))?;
     let shared_store = Arc::new(SharedClipboardStore::new());
     let server_cancel = CancellationToken::new();
 
@@ -153,23 +195,32 @@ pub(crate) fn run_server_with_clipboard_window(
         forward_token.request_cancel("process cancelled");
     });
 
-    let server_config = Arc::clone(&config);
+    let server_live_config = live_config.clone();
     let server_clipboard = Arc::clone(&shared_store);
     let server_token = server_cancel.clone();
     let server_task = runtime.spawn(async move {
         server_token
             .with_async_scope(|scope| async move {
-                serve_on_listener_with_clipboard(listener, server_config, server_clipboard, &scope)
-                    .await
+                serve_on_listener_with_live_state(
+                    listener,
+                    server_live_config,
+                    server_clipboard,
+                    &scope,
+                )
+                .await
             })
             .await
     });
 
     let server_info = ClipboardServerInfo {
         listen_addr,
-        title: config.title().to_owned(),
         configured_tailscale_origin,
-        config,
+        live_config,
+        config_path,
+        saved_profile,
+        active_token_file,
+        extra_cli_read_dirs,
+        include_saved_shares,
         standalone_mode,
     };
 

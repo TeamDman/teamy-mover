@@ -77,8 +77,39 @@ impl ClipboardArgs {
     /// # Errors
     /// Returns an error if config/token preparation, port binding, or the desktop window fails.
     pub fn invoke_window(self, cancellation: &CancellationScope) -> eyre::Result<CliOutput> {
-        let (config, configured_origin) = self.resolve_runtime_config()?;
-        run_server_with_clipboard_window(config, configured_origin, true, cancellation)?;
+        let config_path = self
+            .config_file
+            .as_deref()
+            .map_or_else(ServeProfileConfig::default_path, PathBuf::from);
+        let saved_profile = ServeProfileConfig::load_or_default(&config_path)?;
+        let active_token_file = self
+            .token_file
+            .as_deref()
+            .map_or_else(|| saved_profile.resolve_token_file(), PathBuf::from);
+        let extra_cli_read_dirs = self.read_dir.clone();
+        let include_saved_shares = !self.no_saved_shares;
+        let (config, configured_origin) = saved_profile.build_mobile_server_config(
+            self.inbox_dir.as_deref(),
+            &self.read_dir,
+            include_saved_shares,
+            self.token_file.as_deref(),
+            self.port,
+            None,
+            self.title,
+            self.ledger_file.as_deref(),
+            self.tailscale_origin.as_deref(),
+        )?;
+        run_server_with_clipboard_window(
+            config,
+            configured_origin,
+            config_path,
+            saved_profile,
+            active_token_file,
+            extra_cli_read_dirs,
+            include_saved_shares,
+            true,
+            cancellation,
+        )?;
         Ok(CliOutput::none(None))
     }
 }

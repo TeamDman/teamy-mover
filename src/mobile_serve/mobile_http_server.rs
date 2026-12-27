@@ -1,3 +1,4 @@
+use super::LiveMobileServerConfig;
 use super::MobileServerConfig;
 use super::MobileTransferService;
 use crate::clipboard::SharedClipboardStore;
@@ -89,9 +90,25 @@ pub async fn serve_on_listener_with_clipboard(
     clipboard: Arc<SharedClipboardStore>,
     cancellation: &CancellationScope,
 ) -> eyre::Result<()> {
-    let service = Arc::new(MobileTransferService::open_with_clipboard(
-        config, clipboard,
-    )?);
+    let live_config = LiveMobileServerConfig::open(config)?;
+    serve_on_listener_with_live_state(listener, live_config, clipboard, cancellation).await
+}
+
+/// Serve requests on an already-bound [`TcpListener`] backed by a hot-reloadable
+/// [`LiveMobileServerConfig`] and a shared [`SharedClipboardStore`].
+///
+/// # Errors
+/// Returns an error if accepting a TCP connection fails.
+pub async fn serve_on_listener_with_live_state(
+    listener: TcpListener,
+    live_config: LiveMobileServerConfig,
+    clipboard: Arc<SharedClipboardStore>,
+    cancellation: &CancellationScope,
+) -> eyre::Result<()> {
+    let service = Arc::new(MobileTransferService::open_with_live_state(
+        live_config,
+        clipboard,
+    ));
     let slots = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
 
     loop {

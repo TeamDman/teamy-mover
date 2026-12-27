@@ -1,3 +1,4 @@
+use super::LiveMobileServerConfig;
 use super::MobileBackupCheckRequest;
 use super::MobileBackupCheckResponse;
 use super::MobileBackupCheckResult;
@@ -18,7 +19,6 @@ use super::MobileUploadTombstonedResponse;
 use super::mobile_share_root::is_symlink_or_reparse;
 use super::mobile_share_root::validate_upload_filename;
 use crate::backup::BackupCheckVerdict;
-use crate::backup::BackupLedgerStore;
 use crate::backup::FileHashBundle;
 use crate::backup::FileStreamHasher;
 use crate::backup::NtfsFileIdentity;
@@ -43,7 +43,6 @@ use std::io::Read;
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -67,8 +66,7 @@ const HEADER_DEVICE_ID: &str = "x-device-id";
 /// Request handler for the authenticated loopback mobile transfer, backup, and clipboard API (`v1`).
 #[derive(Debug)]
 pub struct MobileTransferService {
-    config: Arc<MobileServerConfig>,
-    ledger: Arc<Mutex<BackupLedgerStore>>,
+    live_config: LiveMobileServerConfig,
     clipboard: Arc<SharedClipboardStore>,
     staging_seq: AtomicU64,
 }
@@ -91,13 +89,37 @@ impl MobileTransferService {
         config: Arc<MobileServerConfig>,
         clipboard: Arc<SharedClipboardStore>,
     ) -> eyre::Result<Self> {
-        let ledger = BackupLedgerStore::open(config.ledger_path())?;
-        Ok(Self {
-            config,
-            ledger: Arc::new(Mutex::new(ledger)),
+        let live_config = LiveMobileServerConfig::open(config)?;
+        Ok(Self::open_with_live_state(live_config, clipboard))
+    }
+
+    /// Construct a transfer service backed by an externally shared [`LiveMobileServerConfig`] and
+    /// [`SharedClipboardStore`] so configuration updates take effect live without restarting HTTP.
+    #[must_use]
+    pub const fn open_with_live_state(
+        live_config: LiveMobileServerConfig,
+        clipboard: Arc<SharedClipboardStore>,
+    ) -> Self {
+        Self {
+            live_config,
             clipboard,
             staging_seq: AtomicU64::new(1),
-        })
+        }
+    }
+
+    /// Access the live hot-reloadable configuration handle.
+    #[must_use]
+    pub const fn live_config(&self) -> &LiveMobileServerConfig {
+        &self.live_config
+    }
+
+    /// Atomically replace the active [`MobileServerConfig`] and reopen the backup ledger when its
+    /// path changed.
+    ///
+    /// # Errors
+    /// Returns an error if the new backup ledger cannot be opened or fails validation.
+    pub fn reload_config(&self, new_config: MobileServerConfig) -> eyre::Result<()> {
+        self.live_config.reload_config(new_config)
     }
 
     /// Access the live shared clipboard store backing `/v1/clipboard`.
@@ -148,16 +170,17 @@ impl MobileTransferService {
         else {
             return false;
         };
-        headers.next().is_none() && self.config.authorize_bearer(token)
+        let config = self.live_config.snapshot_config();
+        headers.next().is_none() && config.authorize_bearer(token)
     }
 
     fn handle_info(&self) -> Response<MobileResponseBody> {
+        let config = self.live_config.snapshot_config();
         let payload = MobileInfoResponse {
             version: 1,
-            title: self.config.title().to_owned(),
-            max_upload_bytes: self.config.max_upload_bytes(),
-            roots: self
-                .config
+            title: config.title().to_owned(),
+            max_upload_bytes: config.max_upload_bytes(),
+            roots: config
                 .roots()
                 .iter()
                 .map(super::MobileShareRoot::info)
@@ -288,7 +311,8 @@ impl MobileTransferService {
         };
         let root_id = query_param(&params, "root").unwrap_or("inbox").to_owned();
         let rel_path = query_param(&params, "path").unwrap_or("").to_owned();
-        let Some(root) = self.config.find_root(&root_id).cloned() else {
+        let config = self.live_config.snapshot_config();
+        let Some(root) = config.find_root(&root_id).cloned() else {
             return error_response(StatusCode::NOT_FOUND, "unknown share root");
         };
 
@@ -314,7 +338,8 @@ impl MobileTransferService {
         if rel_path.trim_matches('/').is_empty() {
             return error_response(StatusCode::BAD_REQUEST, "path must refer to a file");
         }
-        let Some(root) = self.config.find_root(&root_id).cloned() else {
+        let config = self.live_config.snapshot_config();
+        let Some(root) = config.find_root(&root_id).cloned() else {
             return error_response(StatusCode::NOT_FOUND, "unknown share root");
         };
 
@@ -395,8 +420,9 @@ impl MobileTransferService {
                 Err(msg) => return error_response(StatusCode::BAD_REQUEST, msg),
             };
         let device_id = parse_device_id(request.headers());
+        let (config, active_ledger) = self.live_config.snapshot();
 
-        let max_bytes = self.config.max_upload_bytes();
+        let max_bytes = config.max_upload_bytes();
         if let Some(len_header) = request.headers().get(CONTENT_LENGTH) {
             let Ok(len_str) = len_header.to_str() else {
                 return error_response(StatusCode::BAD_REQUEST, "invalid content-length header");
@@ -414,7 +440,7 @@ impl MobileTransferService {
 
         // Fast pre-stream tombstone refusal when the client sends content or media digests.
         if expected_sha256.is_some() || expected_media_hash.is_some() {
-            let ledger = Arc::clone(&self.ledger);
+            let ledger = Arc::clone(&active_ledger);
             let pre_file = expected_sha256.clone();
             let pre_media = expected_media_hash.clone();
             let pre_tombstone = spawn_blocking(move || {
@@ -429,7 +455,7 @@ impl MobileTransferService {
             }
         }
 
-        let inbox_dir = self.config.inbox().path().to_path_buf();
+        let inbox_dir = config.inbox().path().to_path_buf();
         let seq = self.staging_seq.fetch_add(1, Ordering::Relaxed);
         let staging_path = inbox_dir.join(format!(
             ".teamy-mover-upload-{}-{seq}.part",
@@ -479,7 +505,7 @@ impl MobileTransferService {
         }
 
         // Authoritative post-stream tombstone check (catches uploads without digest headers).
-        let ledger = Arc::clone(&self.ledger);
+        let ledger = Arc::clone(&active_ledger);
         let check_file_sha = bundle.file_sha256.clone();
         let check_media_sha = bundle.media_payload_hash.clone();
         let post_tombstone = spawn_blocking(move || {
@@ -495,7 +521,7 @@ impl MobileTransferService {
         }
 
         let publish_staging = staging_path.clone();
-        let ledger_for_record = Arc::clone(&self.ledger);
+        let ledger_for_record = active_ledger;
         let record_bundle = bundle.clone();
         let publish_result = spawn_blocking(move || -> Result<String, String> {
             let saved_name = publish_without_clobber(&inbox_dir, &publish_staging, &clean_name)?;
@@ -626,7 +652,7 @@ impl MobileTransferService {
             normalized_items.push((item.client_id, file_sha, media_sha));
         }
 
-        let ledger = Arc::clone(&self.ledger);
+        let ledger = self.live_config.snapshot_ledger();
         let result = spawn_blocking(move || -> Result<MobileBackupCheckResponse, String> {
             let guard = ledger
                 .lock()
@@ -705,7 +731,7 @@ impl MobileTransferService {
             _ => 0,
         };
 
-        let ledger = Arc::clone(&self.ledger);
+        let ledger = self.live_config.snapshot_ledger();
         let result = spawn_blocking(move || -> Result<MobileTombstoneListResponse, String> {
             let guard = ledger
                 .lock()
@@ -756,7 +782,7 @@ impl MobileTransferService {
             );
         }
 
-        let ledger = Arc::clone(&self.ledger);
+        let ledger = self.live_config.snapshot_ledger();
         let result = spawn_blocking(move || {
             let mut guard = ledger.lock().map_err(|_poison| {
                 (
@@ -810,7 +836,7 @@ impl MobileTransferService {
             );
         }
 
-        let ledger = Arc::clone(&self.ledger);
+        let ledger = self.live_config.snapshot_ledger();
         let result = spawn_blocking(move || {
             let mut guard = ledger.lock().map_err(|_poison| {
                 (

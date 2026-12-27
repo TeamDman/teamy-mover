@@ -210,6 +210,16 @@ impl MobileServerConfig {
         Ok(format!("teamy-mover:v1 {normalized} {token_str}"))
     }
 
+    /// Validate that `path` contains a well-formed 64-character hexadecimal bearer token without
+    /// returning or exposing the secret token bytes.
+    ///
+    /// # Errors
+    /// Returns an error if the file cannot be read or does not contain 64 ASCII hex characters.
+    pub fn validate_token_file(path: &Path) -> eyre::Result<()> {
+        let _ = load_bearer_token(path)?;
+        Ok(())
+    }
+
     /// Ensure a private 64-hex bearer token file exists at `path`, creating one with OS CSPRNG
     /// entropy if absent.
     ///

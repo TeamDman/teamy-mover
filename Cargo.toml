@@ -25,7 +25,9 @@ getrandom = "0.3"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
+open = "5"
 raw-window-handle = "0.6.2"
+rfd = "0.15.4"
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
 sha2 = "0.10"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

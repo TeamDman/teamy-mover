@@ -1,4 +1,5 @@
 mod connection_string_report;
+mod live_mobile_server_config;
 mod mobile_backup_check_item;
 mod mobile_backup_check_request;
 mod mobile_backup_check_response;
@@ -28,6 +29,7 @@ mod serve_share_list_report;
 mod tailscale_serve_origin;
 
 pub use connection_string_report::ConnectionStringReport;
+pub use live_mobile_server_config::LiveMobileServerConfig;
 pub use mobile_backup_check_item::MobileBackupCheckItem;
 pub use mobile_backup_check_request::MobileBackupCheckRequest;
 pub use mobile_backup_check_response::MobileBackupCheckResponse;
@@ -41,6 +43,7 @@ pub use mobile_http_server::run_mobile_http_server;
 pub use mobile_http_server::run_mobile_http_server_with_clipboard;
 pub use mobile_http_server::serve_on_listener;
 pub use mobile_http_server::serve_on_listener_with_clipboard;
+pub use mobile_http_server::serve_on_listener_with_live_state;
 pub use mobile_info_response::MobileInfoResponse;
 pub use mobile_list_response::MobileListResponse;
 pub use mobile_response_body::MobileResponseBody;

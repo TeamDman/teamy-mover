@@ -22,6 +22,7 @@ use teamy_mover::backup::TombstoneScope;
 use teamy_mover::clipboard::MAX_SHARED_CLIPBOARD_TEXT_BYTES;
 use teamy_mover::clipboard::SharedClipboardEntry;
 use teamy_mover::clipboard::SharedClipboardStore;
+use teamy_mover::mobile_serve::LiveMobileServerConfig;
 use teamy_mover::mobile_serve::MobileBackupCheckItem;
 use teamy_mover::mobile_serve::MobileBackupCheckRequest;
 use teamy_mover::mobile_serve::MobileBackupCheckResponse;
@@ -40,6 +41,7 @@ use teamy_mover::mobile_serve::MobileUploadResponse;
 use teamy_mover::mobile_serve::MobileUploadTombstonedResponse;
 use teamy_mover::mobile_serve::serve_on_listener;
 use teamy_mover::mobile_serve::serve_on_listener_with_clipboard;
+use teamy_mover::mobile_serve::serve_on_listener_with_live_state;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::net::TcpStream;
@@ -79,6 +81,10 @@ async fn send_request(
     Ok((status, collected))
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "End-to-end HTTP mobile serve test exercises auth, uploads without clobber, digest checks, traversal, limits, and downloads"
+)]
 #[tokio::test]
 async fn mobile_serve_authenticates_uploads_without_clobber_and_downloads() -> eyre::Result<()> {
     let tmp = TempDir::new()?;
@@ -339,7 +345,7 @@ async fn mobile_serve_backup_idempotency_tag_lineage_tombstone_and_revive() -> e
         let report = seed_cancel.with_scope(|scope| {
             BackupIndexDirReport::execute(&seeded_dir, &mut ledger, "desktop-seed", &scope)
         })?;
-        assert_eq!(report.files_newly_indexed, 1)
+        assert_eq!(report.files_newly_indexed, 1);
     };
 
     let mut token_bytes = [0_u8; 64];
@@ -824,6 +830,232 @@ async fn mobile_serve_clipboard_sharing_requires_auth_and_shares_live_store() ->
     let del_post_resp: MobileDeleteClipboardResponse = facet_json::from_slice(&bytes)?;
     assert!(del_post_resp.removed);
     assert!(shared_store.is_empty());
+
+    cancel.request_cancel("test complete");
+    server_task.await??;
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Live hot-reload integration test verifies /v1/info, /v1/list, /v1/download, /v1/upload, ledger swap, and failed-reload preservation on one listener"
+)]
+#[tokio::test]
+async fn mobile_serve_hot_reloads_config_without_restarting_listener() -> eyre::Result<()> {
+    let tmp = TempDir::new()?;
+    let inbox_a = tmp.path().join("inbox-a");
+    let inbox_b = tmp.path().join("inbox-b");
+    let share_one = tmp.path().join("share-one");
+    let ledger_a = tmp.path().join("ledger-a.ndjson");
+    let ledger_b = tmp.path().join("ledger-b.ndjson");
+    let corrupt_ledger = tmp.path().join("corrupt.ndjson");
+    std::fs::create_dir_all(&inbox_a)?;
+    std::fs::create_dir_all(&inbox_b)?;
+    std::fs::create_dir_all(&share_one)?;
+    std::fs::write(inbox_a.join("before.txt"), b"from-inbox-a")?;
+    std::fs::write(inbox_b.join("after.txt"), b"from-inbox-b")?;
+    std::fs::write(share_one.join("shared.txt"), b"hello-shared")?;
+    std::fs::write(&corrupt_ledger, b"{broken json\n")?;
+
+    let mut token_bytes = [0_u8; 64];
+    token_bytes.copy_from_slice(TEST_TOKEN.as_bytes());
+
+    let initial_config = MobileServerConfig::new_for_test(
+        "Initial Desktop".to_owned(),
+        0,
+        64 * 1024,
+        token_bytes,
+        vec![MobileShareRoot::open(
+            "inbox".to_owned(),
+            Some("Inbox".to_owned()),
+            &inbox_a,
+            true,
+        )?],
+    )?
+    .with_ledger_path(ledger_a);
+
+    let live_config = LiveMobileServerConfig::open(Arc::new(initial_config))?;
+    let shared_store = Arc::new(SharedClipboardStore::new());
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let addr = listener.local_addr()?;
+    let cancel = CancellationToken::new();
+    let server_cancel = cancel.clone();
+    let server_live = live_config.clone();
+    let server_store = Arc::clone(&shared_store);
+    let server_task = tokio::spawn(async move {
+        server_cancel
+            .with_async_scope(|scope| async move {
+                serve_on_listener_with_live_state(listener, server_live, server_store, &scope).await
+            })
+            .await
+    });
+
+    // 1. Before reload: initial title, 1 root (inbox), lists inbox-a contents.
+    let (status, bytes) = send_request(
+        addr,
+        Method::GET,
+        "/v1/info",
+        Some(TEST_TOKEN),
+        None,
+        Vec::new(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let info_before: MobileInfoResponse = facet_json::from_slice(&bytes)?;
+    assert_eq!(info_before.title, "Initial Desktop");
+    assert_eq!(info_before.max_upload_bytes, 64 * 1024);
+    assert_eq!(info_before.roots.len(), 1);
+    assert_eq!(info_before.roots[0].id, "inbox");
+
+    let (status, bytes) = send_request(
+        addr,
+        Method::GET,
+        "/v1/list?root=inbox",
+        Some(TEST_TOKEN),
+        None,
+        Vec::new(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let list_before: MobileListResponse = facet_json::from_slice(&bytes)?;
+    assert_eq!(list_before.entries.len(), 1);
+    assert_eq!(list_before.entries[0].name, "before.txt");
+
+    let (status, _) = send_request(
+        addr,
+        Method::GET,
+        "/v1/list?root=share-1",
+        Some(TEST_TOKEN),
+        None,
+        Vec::new(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // 2. Hot-reload config with new inbox, new read-only share, new title, larger limit, and new ledger.
+    let reloaded_config = MobileServerConfig::new_for_test(
+        "Reloaded Desktop".to_owned(),
+        0,
+        128 * 1024,
+        token_bytes,
+        vec![
+            MobileShareRoot::open("inbox".to_owned(), Some("Inbox".to_owned()), &inbox_b, true)?,
+            MobileShareRoot::open(
+                "share-1".to_owned(),
+                Some("Share One".to_owned()),
+                &share_one,
+                false,
+            )?,
+        ],
+    )?
+    .with_ledger_path(ledger_b.clone());
+    live_config.reload_config(reloaded_config)?;
+
+    // 3. Same listener immediately reflects updated /v1/info, /v1/list, /v1/download, and /v1/upload!
+    let (status, bytes) = send_request(
+        addr,
+        Method::GET,
+        "/v1/info",
+        Some(TEST_TOKEN),
+        None,
+        Vec::new(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let info_after: MobileInfoResponse = facet_json::from_slice(&bytes)?;
+    assert_eq!(info_after.title, "Reloaded Desktop");
+    assert_eq!(info_after.max_upload_bytes, 128 * 1024);
+    assert_eq!(info_after.roots.len(), 2);
+    assert_eq!(info_after.roots[0].id, "inbox");
+    assert!(info_after.roots[0].writable);
+    assert_eq!(info_after.roots[1].id, "share-1");
+    assert!(!info_after.roots[1].writable);
+
+    let (status, bytes) = send_request(
+        addr,
+        Method::GET,
+        "/v1/list?root=inbox",
+        Some(TEST_TOKEN),
+        None,
+        Vec::new(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let list_inbox_after: MobileListResponse = facet_json::from_slice(&bytes)?;
+    assert_eq!(list_inbox_after.entries.len(), 1);
+    assert_eq!(list_inbox_after.entries[0].name, "after.txt");
+
+    let (status, bytes) = send_request(
+        addr,
+        Method::GET,
+        "/v1/list?root=share-1",
+        Some(TEST_TOKEN),
+        None,
+        Vec::new(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let list_share_after: MobileListResponse = facet_json::from_slice(&bytes)?;
+    assert_eq!(list_share_after.entries.len(), 1);
+    assert_eq!(list_share_after.entries[0].name, "shared.txt");
+
+    let (status, dl_bytes) = send_request(
+        addr,
+        Method::GET,
+        "/v1/download?root=share-1&path=shared.txt",
+        Some(TEST_TOKEN),
+        None,
+        Vec::new(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(dl_bytes, b"hello-shared");
+
+    let upload_payload = b"lands-in-inbox-b".to_vec();
+    let (status, _) = send_request(
+        addr,
+        Method::POST,
+        "/v1/upload?name=fresh.txt",
+        Some(TEST_TOKEN),
+        None,
+        upload_payload.clone(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(std::fs::read(inbox_b.join("fresh.txt"))?, upload_payload);
+    assert!(!inbox_a.join("fresh.txt").exists());
+    assert!(ledger_b.is_file());
+
+    // 4. Failed reload (corrupt ledger) preserves active reloaded state on the live server.
+    let bad_config = MobileServerConfig::new_for_test(
+        "Broken Config".to_owned(),
+        0,
+        64 * 1024,
+        token_bytes,
+        vec![MobileShareRoot::open(
+            "inbox".to_owned(),
+            None,
+            &inbox_a,
+            true,
+        )?],
+    )?
+    .with_ledger_path(corrupt_ledger);
+    let _ = live_config.reload_config(bad_config).unwrap_err();
+
+    let (status, bytes) = send_request(
+        addr,
+        Method::GET,
+        "/v1/info",
+        Some(TEST_TOKEN),
+        None,
+        Vec::new(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let info_still_good: MobileInfoResponse = facet_json::from_slice(&bytes)?;
+    assert_eq!(info_still_good.title, "Reloaded Desktop");
+    assert_eq!(info_still_good.roots.len(), 2);
 
     cancel.request_cancel("test complete");
     server_task.await??;
