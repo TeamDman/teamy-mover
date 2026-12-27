@@ -45,9 +45,9 @@ pub struct Cli {
     #[arbitrary(default)]
     pub builtins: FigueBuiltins,
 
-    /// The command to run.
+    /// The command to run; omitted opens the desktop server window (`serve --ui`) using saved config.
     #[facet(args::subcommand)]
-    pub command: Command,
+    pub command: Option<Command>,
 }
 
 impl PartialEq for Cli {
@@ -58,21 +58,33 @@ impl PartialEq for Cli {
 }
 
 impl Cli {
+    /// Return the subcommand name for tracing and completion-budget reporting.
+    #[must_use]
+    pub const fn command_name(&self) -> &'static str {
+        match &self.command {
+            Some(command) => command.name(),
+            None => "serve-ui",
+        }
+    }
+
     pub(crate) fn invoke_early(&self) -> eyre::Result<Option<CliOutput>> {
         match &self.command {
-            Command::Transfer(transfer) => match &transfer.command {
+            Some(Command::Transfer(transfer)) => match &transfer.command {
                 transfer::TransferCommand::Send(args) => args.invoke_early(),
                 transfer::TransferCommand::Receive(args) => args.invoke_early(),
                 transfer::TransferCommand::ValidateManifest(_) => Ok(None),
             },
-            Command::Backup(_)
-            | Command::Clipboard(_)
-            | Command::Config(_)
-            | Command::CrossDevice(_)
-            | Command::Plan(_)
-            | Command::Reconcile(_)
-            | Command::Delete(_)
-            | Command::Serve(_) => Ok(None),
+            None
+            | Some(
+                Command::Backup(_)
+                | Command::Clipboard(_)
+                | Command::Config(_)
+                | Command::CrossDevice(_)
+                | Command::Plan(_)
+                | Command::Reconcile(_)
+                | Command::Delete(_)
+                | Command::Serve(_),
+            ) => Ok(None),
         }
     }
 
@@ -81,18 +93,21 @@ impl Cli {
     #[must_use]
     pub fn uses_inline_ui(&self) -> bool {
         match &self.command {
-            Command::Delete(delete) => match &delete.command {
+            Some(Command::Delete(delete)) => match &delete.command {
                 delete::DeleteCommand::Apply(args) => should_use_inline_ui(args.no_ui),
                 delete::DeleteCommand::Plan(_) | delete::DeleteCommand::RecycleBin(_) => false,
             },
-            Command::Backup(_)
-            | Command::Clipboard(_)
-            | Command::Config(_)
-            | Command::CrossDevice(_)
-            | Command::Plan(_)
-            | Command::Reconcile(_)
-            | Command::Transfer(_)
-            | Command::Serve(_) => false,
+            None
+            | Some(
+                Command::Backup(_)
+                | Command::Clipboard(_)
+                | Command::Config(_)
+                | Command::CrossDevice(_)
+                | Command::Plan(_)
+                | Command::Reconcile(_)
+                | Command::Transfer(_)
+                | Command::Serve(_),
+            ) => false,
         }
     }
 
@@ -104,7 +119,14 @@ impl Cli {
         terminal_logging: TerminalLoggingHandle,
         cancellation_scope: CancellationScope,
     ) -> eyre::Result<CliOutput> {
-        match self.command {
+        let Some(command) = self.command else {
+            return ServeArgs {
+                ui: true,
+                ..ServeArgs::default()
+            }
+            .invoke_with_ui(&cancellation_scope);
+        };
+        match command {
             Command::Clipboard(args) => args.invoke_window(&cancellation_scope),
             Command::Serve(args) if args.ui => args.invoke_with_ui(&cancellation_scope),
             other => {
@@ -131,7 +153,8 @@ impl Cli {
     }
 }
 
-/// Plan metadata commands. Every operation requires an explicit subcommand.
+/// Subcommands for move planning, reconciliation, transfer, configuration, and serving.
+/// Omit the subcommand to open the desktop server window (`serve --ui`) using saved config.
 #[derive(Facet, Arbitrary, Debug, PartialEq)]
 #[repr(u8)]
 pub enum Command {
@@ -190,5 +213,20 @@ impl Command {
             Command::Backup(args) => args.invoke(&cancellation_scope).await,
             Command::CrossDevice(args) => args.invoke(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bare_invocation_parses_to_default_desktop_ui_launch() {
+        let cli: Cli = figue::from_slice::<Cli>(&[])
+            .into_result()
+            .expect("bare invocation should parse without a required subcommand")
+            .value;
+        assert!(cli.command.is_none());
+        assert_eq!(cli.command_name(), "serve-ui");
     }
 }

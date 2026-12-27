@@ -104,6 +104,9 @@ pub fn run_clipboard_window(
     shared_store: Arc<SharedClipboardStore>,
     cancellation: &CancellationScope,
 ) -> eyre::Result<()> {
+    #[cfg(windows)]
+    crate::windows_startup::detach_standalone_console();
+
     let initial_title = server_info.live_config.snapshot_config().title().to_owned();
     let window_title = format!("Teamy Mover — {initial_title}");
     let viewport = ViewportBuilder::default()

@@ -118,7 +118,7 @@ pub fn main() -> eyre::Result<()> {
 
     // Invoke whatever command was requested and render its output once at the top level
     let requested_output_format = cli.global_args.output_format;
-    let command_name = cli.command.name();
+    let command_name = cli.command_name();
     tracing::debug!(command = command_name, "Dispatching command");
     let result: eyre::Result<()> = cancellation_token.with_scope(|scope| {
         let _command_span = tracing::info_span!("command", command = command_name).entered();
