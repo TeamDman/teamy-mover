@@ -1,9 +1,9 @@
 use super::ClipboardUsageRecord;
 use super::clipboard_usage_disk_state::ClipboardUsageDiskState;
+use crate::paths::default_app_data_dir;
 use eyre::Context;
 use eyre::ensure;
 use std::collections::HashMap;
-use std::env;
 use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
@@ -159,32 +159,6 @@ impl ClipboardUsageStore {
             self.records.remove(&evict_sha);
         }
     }
-}
-
-/// Resolve the per-user local application data directory for `teamy-mover`.
-#[must_use]
-pub fn default_app_data_dir() -> PathBuf {
-    #[cfg(windows)]
-    if let Some(local_app_data) = env::var_os("LOCALAPPDATA")
-        && !local_app_data.is_empty()
-    {
-        return PathBuf::from(local_app_data).join("teamy-mover");
-    }
-    #[cfg(not(windows))]
-    if let Some(xdg) = env::var_os("XDG_DATA_HOME")
-        && !xdg.is_empty()
-    {
-        return PathBuf::from(xdg).join("teamy-mover");
-    }
-    if let Some(home) = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE"))
-        && !home.is_empty()
-    {
-        return PathBuf::from(home)
-            .join(".local")
-            .join("share")
-            .join("teamy-mover");
-    }
-    env::temp_dir().join("teamy-mover")
 }
 
 fn is_valid_sha256(value: &str) -> bool {

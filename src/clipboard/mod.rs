@@ -9,12 +9,12 @@ mod shared_clipboard_entry;
 mod shared_clipboard_store;
 mod windows_clipboard_history;
 
+pub use crate::paths::default_app_data_dir;
 pub use clipboard_history_entry::ClipboardHistoryEntry;
 pub use clipboard_history_snapshot::ClipboardHistorySnapshot;
 pub use clipboard_sort_mode::ClipboardSortMode;
 pub use clipboard_usage_record::ClipboardUsageRecord;
 pub use clipboard_usage_store::ClipboardUsageStore;
-pub use clipboard_usage_store::default_app_data_dir;
 pub use shared_clipboard_entry::SharedClipboardEntry;
 pub use shared_clipboard_entry::compute_clipboard_sha256;
 pub use shared_clipboard_entry::current_unix_ms;
@@ -28,3 +28,4 @@ pub use windows_clipboard_history::MAX_HISTORY_ITEMS_DISPLAYED;
 pub use windows_clipboard_history::MAX_HISTORY_ITEMS_READ;
 pub use windows_clipboard_history::read_current_clipboard_text;
 pub use windows_clipboard_history::read_windows_clipboard_history;
+pub use windows_clipboard_history::write_current_clipboard_text;

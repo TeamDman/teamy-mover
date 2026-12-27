@@ -1,5 +1,6 @@
 pub mod backup;
 pub mod clipboard;
+pub mod config;
 pub mod cross_device;
 pub mod delete;
 pub mod facet_shape;
@@ -12,6 +13,7 @@ pub mod transfer;
 
 use crate::cli::backup::BackupArgs;
 use crate::cli::clipboard::ClipboardArgs;
+use crate::cli::config::ConfigArgs;
 use crate::cli::cross_device::CrossDeviceArgs;
 use crate::cli::delete::DeleteArgs;
 use crate::cli::global_args::GlobalArgs;
@@ -65,6 +67,7 @@ impl Cli {
             },
             Command::Backup(_)
             | Command::Clipboard(_)
+            | Command::Config(_)
             | Command::CrossDevice(_)
             | Command::Plan(_)
             | Command::Reconcile(_)
@@ -84,6 +87,7 @@ impl Cli {
             },
             Command::Backup(_)
             | Command::Clipboard(_)
+            | Command::Config(_)
             | Command::CrossDevice(_)
             | Command::Plan(_)
             | Command::Reconcile(_)
@@ -141,6 +145,8 @@ pub enum Command {
     Transfer(TransferArgs),
     /// Serve an authenticated loopback inbox and browseable folders for the Android client.
     Serve(ServeArgs),
+    /// Inspect and manage persistent serve defaults, shared folders, and Android connection strings.
+    Config(ConfigArgs),
     /// Open the desktop clipboard-sharing window for intentionally sharing Windows clipboard items with your phone.
     Clipboard(ClipboardArgs),
     /// Manage the append-only photo/file backup receipt and tombstone ledger.
@@ -158,6 +164,7 @@ impl Command {
             Self::Delete(_) => "delete",
             Self::Transfer(_) => "transfer",
             Self::Serve(_) => "serve",
+            Self::Config(_) => "config",
             Self::Clipboard(_) => "clipboard",
             Self::Backup(_) => "backup",
             Self::CrossDevice(_) => "cross-device",
@@ -178,6 +185,7 @@ impl Command {
             Command::Delete(args) => args.invoke(terminal_logging, &cancellation_scope).await,
             Command::Transfer(args) => args.invoke().await,
             Command::Serve(args) => args.invoke(&cancellation_scope).await,
+            Command::Config(args) => args.invoke(),
             Command::Clipboard(args) => args.invoke_window(&cancellation_scope),
             Command::Backup(args) => args.invoke(&cancellation_scope).await,
             Command::CrossDevice(args) => args.invoke(),

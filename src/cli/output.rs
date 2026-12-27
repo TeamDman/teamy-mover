@@ -45,6 +45,7 @@ trait CliOutputValue {
 
 struct FacetCliOutput<T> {
     value: T,
+    plain_text: Option<String>,
 }
 
 impl CliOutput {
@@ -62,7 +63,30 @@ impl CliOutput {
         T: Facet<'static> + 'static,
     {
         Self {
-            value: Some(Box::new(FacetCliOutput { value })),
+            value: Some(Box::new(FacetCliOutput {
+                value,
+                plain_text: None,
+            })),
+            elapsed_duration_warn_threshold,
+        }
+    }
+
+    /// Emit a typed Facet value for JSON/CSV/HTML while printing `plain_text` directly in `text`
+    /// mode (for example a single-line connection string suited for copying or piping).
+    #[must_use]
+    pub fn facet_with_plain_text<T>(
+        value: T,
+        plain_text: String,
+        elapsed_duration_warn_threshold: Option<std::time::Duration>,
+    ) -> Self
+    where
+        T: Facet<'static> + 'static,
+    {
+        Self {
+            value: Some(Box::new(FacetCliOutput {
+                value,
+                plain_text: Some(plain_text),
+            })),
             elapsed_duration_warn_threshold,
         }
     }
@@ -110,13 +134,19 @@ where
         stdout_is_terminal: bool,
     ) -> eyre::Result<Option<String>> {
         let rendered = match format {
-            OutputFormat::Text => PrettyPrinter::new()
-                .with_colors(if stdout_is_terminal {
-                    ColorMode::Always
+            OutputFormat::Text => {
+                if let Some(ref text) = self.plain_text {
+                    text.clone()
                 } else {
-                    ColorMode::Never
-                })
-                .format(&self.value),
+                    PrettyPrinter::new()
+                        .with_colors(if stdout_is_terminal {
+                            ColorMode::Always
+                        } else {
+                            ColorMode::Never
+                        })
+                        .format(&self.value)
+                }
+            }
             OutputFormat::Json => facet_json::to_string_pretty(&self.value)
                 .wrap_err("failed to serialize command output as JSON")?,
             OutputFormat::Csv => facet_csv::to_string(&self.value)

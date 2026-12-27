@@ -9,6 +9,7 @@ pub mod delete;
 mod elapsed_duration;
 pub mod logging_init;
 pub mod mobile_serve;
+pub mod paths;
 pub mod planning;
 pub mod reconcile;
 pub mod terminal;

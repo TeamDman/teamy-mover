@@ -1,7 +1,7 @@
 use crate::cli::output::CliOutput;
 use crate::clipboard::SharedClipboardStore;
 use crate::mobile_serve::MobileServerConfig;
-use crate::mobile_serve::normalize_tailscale_https_origin;
+use crate::mobile_serve::ServeProfileConfig;
 use crate::mobile_serve::run_mobile_http_server;
 use crate::mobile_serve::serve_on_listener_with_clipboard;
 use crate::ui_egui::ClipboardServerInfo;
@@ -11,61 +11,87 @@ use eyre::Context;
 use facet::Facet;
 use figue as args;
 use std::net::Ipv4Addr;
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use teamy_cancellation::CancellationScope;
 use teamy_cancellation::CancellationToken;
 use tokio::net::TcpListener;
 
-/// Serve an authenticated loopback inbox, optional read-only folders, backup ledger, and
+/// Serve an authenticated loopback inbox, configured read-only folders, backup ledger, and
 /// intentional clipboard sharing for the Android client.
-#[derive(Arbitrary, Debug, Facet, PartialEq)]
+///
+/// Loads saved defaults from `serve-config.json` (managed via `teamy-mover config`) so running
+/// `teamy-mover serve` or `teamy-mover serve --ui` requires no arguments.
+#[derive(Arbitrary, Debug, Default, Facet, PartialEq)]
 #[facet(rename_all = "kebab-case")]
 pub struct ServeArgs {
-    /// Writable desktop inbox directory where uploaded files are published without clobbering.
+    /// Writable desktop inbox directory override (defaults to saved config or `<app-data-dir>/inbox`).
     #[facet(args::named)]
-    pub inbox_dir: String,
+    pub inbox_dir: Option<String>,
     /// Additional read-only desktop folders exposed for browsing and download (repeatable).
     #[facet(args::named, default)]
     pub read_dir: Vec<String>,
-    /// File containing a random 64-hex-character bearer credential.
+    /// Bearer credential file override (defaults to saved config or `<app-data-dir>/mobile-serve-token.txt`).
     #[facet(args::named)]
-    pub token_file: String,
-    /// TCP port on IPv4 loopback (`127.0.0.1`). Expose remotely only with `tailscale serve`.
-    #[facet(args::named, default = 7356)]
-    pub port: u16,
-    /// Maximum single-file upload size in MiB (default 2048 MiB).
-    #[facet(args::named, default = 2048)]
-    pub max_upload_mib: u64,
-    /// Optional desktop display label shown inside the Android client.
+    pub token_file: Option<String>,
+    /// Loopback TCP port override on `127.0.0.1` (defaults to saved config or `7356`).
+    #[facet(args::named)]
+    pub port: Option<u16>,
+    /// Maximum single-file upload size override in MiB (defaults to saved config or `2048`).
+    #[facet(args::named)]
+    pub max_upload_mib: Option<u64>,
+    /// Optional desktop display label override shown inside the Android client.
     #[facet(args::named)]
     pub title: Option<String>,
-    /// Optional append-only NDJSON backup ledger file path (defaults inside `--inbox-dir`).
+    /// Optional append-only NDJSON backup ledger file override (defaults to saved config or `<app-data-dir>/backup-ledger.ndjson`).
     #[facet(args::named)]
     pub ledger_file: Option<String>,
+    /// Optional Tailscale HTTPS origin override (e.g. `https://<host>.<tailnet>.ts.net:8444`).
+    #[facet(args::named)]
+    pub tailscale_origin: Option<String>,
+    /// Optional path to a `serve-config.json` file (defaults to `<app-data-dir>/serve-config.json`).
+    #[facet(args::named)]
+    pub config_file: Option<String>,
     /// Open the interactive desktop clipboard-sharing window alongside the live server.
     #[facet(args::named, default)]
     pub ui: bool,
-    /// Optional Tailscale HTTPS origin (e.g. `https://<host>.<tailnet>.ts.net:8444`) used for the one-click connection string in `--ui` mode.
-    #[facet(args::named)]
-    pub tailscale_origin: Option<String>,
+    /// Ignore saved read-only shares from `serve-config.json` for this run (still honors CLI `--read-dir`).
+    #[facet(args::named, default)]
+    pub no_saved_shares: bool,
 }
 
 impl ServeArgs {
+    /// Merge saved `serve-config.json` defaults with CLI overrides, auto-creating missing
+    /// default/saved inbox directories and bearer token files.
+    ///
+    /// # Errors
+    /// Returns an error if config loading, validation, directory/token preparation, or opening
+    /// configured roots fails.
+    pub fn resolve_runtime_config(self) -> eyre::Result<(MobileServerConfig, Option<String>)> {
+        let config_path = self
+            .config_file
+            .as_deref()
+            .map_or_else(ServeProfileConfig::default_path, PathBuf::from);
+        let profile = ServeProfileConfig::load_or_default(&config_path)?;
+        profile.build_mobile_server_config(
+            self.inbox_dir.as_deref(),
+            &self.read_dir,
+            !self.no_saved_shares,
+            self.token_file.as_deref(),
+            self.port,
+            self.max_upload_mib,
+            self.title,
+            self.ledger_file.as_deref(),
+            self.tailscale_origin.as_deref(),
+        )
+    }
+
     /// Validate inputs and run the headless loopback mobile transfer server until cancelled.
     ///
     /// # Errors
     /// Returns an error if configuration, token, or directories are invalid, or if binding fails.
     pub async fn invoke(self, cancellation: &CancellationScope) -> eyre::Result<CliOutput> {
-        let config = MobileServerConfig::load(
-            Path::new(&self.inbox_dir),
-            &self.read_dir,
-            Path::new(&self.token_file),
-            self.port,
-            self.max_upload_mib,
-            self.title,
-            self.ledger_file.as_deref().map(Path::new),
-        )?;
+        let (config, _configured_origin) = self.resolve_runtime_config()?;
         run_mobile_http_server(config, cancellation).await?;
         Ok(CliOutput::none(None))
     }
@@ -76,26 +102,7 @@ impl ServeArgs {
     /// # Errors
     /// Returns an error if configuration, binding, or the desktop window fails.
     pub fn invoke_with_ui(self, cancellation: &CancellationScope) -> eyre::Result<CliOutput> {
-        let configured_origin = match self.tailscale_origin {
-            Some(raw) => {
-                let Some(valid) = normalize_tailscale_https_origin(&raw) else {
-                    return Err(eyre::eyre!(
-                        "invalid --tailscale-origin `{raw}`: expected `https://<host>.<tailnet>.ts.net[:port]`"
-                    ));
-                };
-                Some(valid)
-            }
-            None => None,
-        };
-        let config = MobileServerConfig::load(
-            Path::new(&self.inbox_dir),
-            &self.read_dir,
-            Path::new(&self.token_file),
-            self.port,
-            self.max_upload_mib,
-            self.title,
-            self.ledger_file.as_deref().map(Path::new),
-        )?;
+        let (config, configured_origin) = self.resolve_runtime_config()?;
         run_server_with_clipboard_window(config, configured_origin, false, cancellation)?;
         Ok(CliOutput::none(None))
     }
@@ -178,4 +185,75 @@ pub(crate) fn run_server_with_clipboard_window(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
+    #[test]
+    fn serve_args_merges_saved_config_cli_overrides_and_no_saved_shares() -> eyre::Result<()> {
+        let tmp = TempDir::new()?;
+        let config_path = tmp.path().join("serve-config.json");
+        let saved_inbox = tmp.path().join("inbox");
+        let saved_token = tmp.path().join("mobile-serve-token.txt");
+        let saved_ledger = tmp.path().join("backup-ledger.ndjson");
+        let share_one = tmp.path().join("ShareOne");
+        let share_two = tmp.path().join("ShareTwo");
+        fs::create_dir_all(&share_one)?;
+        fs::create_dir_all(&share_two)?;
+
+        let mut profile = ServeProfileConfig {
+            inbox_dir: Some(saved_inbox.display().to_string()),
+            token_file: Some(saved_token.display().to_string()),
+            ledger_file: Some(saved_ledger.display().to_string()),
+            port: 7410,
+            max_upload_mib: 512,
+            title: Some("Saved Profile".to_owned()),
+            tailscale_origin: Some("https://saved.example.ts.net:8444".to_owned()),
+            ..ServeProfileConfig::default()
+        };
+        profile.add_read_dir(&share_one)?;
+        profile.save(&config_path)?;
+
+        // Default invocation uses saved profile, auto-creates inbox + token, and merges extra CLI share.
+        let args = ServeArgs {
+            config_file: Some(config_path.display().to_string()),
+            read_dir: vec![share_two.display().to_string()],
+            ..ServeArgs::default()
+        };
+        let (cfg, origin) = args.resolve_runtime_config()?;
+        assert!(saved_inbox.is_dir());
+        assert!(saved_token.is_file());
+        assert_eq!(cfg.port(), 7410);
+        assert_eq!(cfg.max_upload_bytes(), 512 * 1024 * 1024);
+        assert_eq!(cfg.title(), "Saved Profile");
+        assert_eq!(cfg.ledger_path(), saved_ledger.as_path());
+        assert_eq!(cfg.roots().len(), 3);
+        assert_eq!(origin.as_deref(), Some("https://saved.example.ts.net:8444"));
+
+        // `--no-saved-shares` plus explicit overrides.
+        let override_args = ServeArgs {
+            config_file: Some(config_path.display().to_string()),
+            read_dir: vec![share_two.display().to_string()],
+            port: Some(7422),
+            max_upload_mib: Some(64),
+            title: Some("Override Title".to_owned()),
+            tailscale_origin: Some("https://override.example.ts.net:8444".to_owned()),
+            no_saved_shares: true,
+            ..ServeArgs::default()
+        };
+        let (override_cfg, override_origin) = override_args.resolve_runtime_config()?;
+        assert_eq!(override_cfg.port(), 7422);
+        assert_eq!(override_cfg.max_upload_bytes(), 64 * 1024 * 1024);
+        assert_eq!(override_cfg.title(), "Override Title");
+        assert_eq!(override_cfg.roots().len(), 2);
+        assert_eq!(
+            override_origin.as_deref(),
+            Some("https://override.example.ts.net:8444")
+        );
+        Ok(())
+    }
 }

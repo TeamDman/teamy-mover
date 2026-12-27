@@ -190,6 +190,26 @@ impl MobileServerConfig {
         Some(format!("teamy-mover:v1 {normalized} {token_str}"))
     }
 
+    /// Format a one-line Android connection string (`teamy-mover:v1 <https-origin> <64-hex>`)
+    /// directly from a validated bearer token file and Tailscale HTTPS origin.
+    ///
+    /// # Errors
+    /// Returns an error if `https_origin` is invalid or the bearer token file is unreadable/invalid.
+    pub fn connection_string_for_token_file(
+        token_file: &Path,
+        https_origin: &str,
+    ) -> eyre::Result<String> {
+        let Some(normalized) = normalize_tailscale_https_origin(https_origin) else {
+            return Err(eyre::eyre!(
+                "invalid Tailscale HTTPS origin `{https_origin}`: expected `https://<host>.<tailnet>.ts.net[:port]`"
+            ));
+        };
+        let token = load_bearer_token(token_file)?;
+        let token_str = std::str::from_utf8(&token)
+            .wrap_err("validated ASCII hex bearer token must be valid UTF-8")?;
+        Ok(format!("teamy-mover:v1 {normalized} {token_str}"))
+    }
+
     /// Ensure a private 64-hex bearer token file exists at `path`, creating one with OS CSPRNG
     /// entropy if absent.
     ///

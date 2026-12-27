@@ -41,6 +41,25 @@ pub fn read_current_clipboard_text() -> Option<String> {
     }
 }
 
+/// Write Unicode text to the system clipboard using native Win32 `CF_UNICODETEXT` APIs.
+///
+/// # Errors
+/// Returns an error if allocating clipboard memory, opening the clipboard, or publishing the
+/// Unicode text fails (or on non-Windows platforms).
+pub fn write_current_clipboard_text(text: &str) -> eyre::Result<()> {
+    #[cfg(windows)]
+    {
+        write_win32_clipboard_unicode_text(text)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = text;
+        Err(eyre::eyre!(
+            "copying text to the clipboard is only supported on Windows"
+        ))
+    }
+}
+
 /// Read local Windows Clipboard History via `WinRT` `Clipboard::GetHistoryItemsAsync`,
 /// supplemented by the current Win32 clipboard text when available.
 ///
@@ -291,6 +310,111 @@ fn read_win32_clipboard_unicode_text() -> Option<String> {
     // SAFETY: `ptr` points to `len` valid UTF-16 code units while `_lock_guard` is held.
     let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
     Some(String::from_utf16_lossy(slice))
+}
+
+#[cfg(windows)]
+fn write_win32_clipboard_unicode_text(text: &str) -> eyre::Result<()> {
+    use eyre::Context;
+    use std::thread;
+    use std::time::Duration;
+    use windows::Win32::Foundation::GlobalFree;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Foundation::HGLOBAL;
+    use windows::Win32::System::DataExchange::CloseClipboard;
+    use windows::Win32::System::DataExchange::EmptyClipboard;
+    use windows::Win32::System::DataExchange::OpenClipboard;
+    use windows::Win32::System::DataExchange::SetClipboardData;
+    use windows::Win32::System::Memory::GMEM_MOVEABLE;
+    use windows::Win32::System::Memory::GlobalAlloc;
+    use windows::Win32::System::Memory::GlobalLock;
+    use windows::Win32::System::Memory::GlobalUnlock;
+    use windows::Win32::System::Ole::CF_UNICODETEXT;
+
+    struct ClipboardOpenGuard;
+    impl Drop for ClipboardOpenGuard {
+        fn drop(&mut self) {
+            // SAFETY: Balances a successful `OpenClipboard` call on this thread.
+            let _ = unsafe { CloseClipboard() };
+        }
+    }
+
+    struct GlobalLockGuard(HGLOBAL);
+    impl Drop for GlobalLockGuard {
+        fn drop(&mut self) {
+            // SAFETY: Balances a successful `GlobalLock` call on `self.0`.
+            let _ = unsafe { GlobalUnlock(self.0) };
+        }
+    }
+
+    /// Owns an `HGLOBAL` allocated by `GlobalAlloc` until ownership transfers to Windows via
+    /// a successful `SetClipboardData` call.
+    struct OwnedGlobalMem(Option<HGLOBAL>);
+    impl OwnedGlobalMem {
+        fn disarm(&mut self) {
+            self.0 = None;
+        }
+    }
+    impl Drop for OwnedGlobalMem {
+        fn drop(&mut self) {
+            if let Some(mem) = self.0.take() {
+                // SAFETY: `mem` was allocated by `GlobalAlloc` and never transferred to Windows.
+                let _ = unsafe { GlobalFree(Some(mem)) };
+            }
+        }
+    }
+
+    let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let byte_len = utf16
+        .len()
+        .checked_mul(std::mem::size_of::<u16>())
+        .ok_or_else(|| eyre::eyre!("clipboard UTF-16 buffer size overflow"))?;
+
+    // SAFETY: Allocates moveable global memory sized for the NUL-terminated UTF-16 string.
+    let hglobal = unsafe { GlobalAlloc(GMEM_MOVEABLE, byte_len) }
+        .wrap_err("GlobalAlloc failed for clipboard Unicode text")?;
+    let mut owned_mem = OwnedGlobalMem(Some(hglobal));
+
+    {
+        // SAFETY: Locks our freshly allocated `HGLOBAL` until `_lock_guard` drops before `SetClipboardData`.
+        let dest_ptr = unsafe { GlobalLock(hglobal) }.cast::<u16>();
+        if dest_ptr.is_null() {
+            return Err(eyre::eyre!("GlobalLock returned null for clipboard buffer"));
+        }
+        let _lock_guard = GlobalLockGuard(hglobal);
+        // SAFETY: `dest_ptr` points to `utf16.len()` writable `u16` elements in a disjoint allocation.
+        unsafe {
+            std::ptr::copy_nonoverlapping(utf16.as_ptr(), dest_ptr, utf16.len());
+        }
+    }
+
+    let mut opened = false;
+    for attempt in 0..5_u8 {
+        // SAFETY: Attempts to open the system clipboard on this thread; closed by `_open_guard`.
+        if unsafe { OpenClipboard(None) }.is_ok() {
+            opened = true;
+            break;
+        }
+        if attempt < 4 {
+            thread::sleep(Duration::from_millis(15));
+        }
+    }
+    if !opened {
+        return Err(eyre::eyre!(
+            "could not open Windows clipboard (another application may be holding it)"
+        ));
+    }
+    let _open_guard = ClipboardOpenGuard;
+
+    // SAFETY: Clipboard is open on this thread.
+    unsafe { EmptyClipboard() }.wrap_err("EmptyClipboard failed")?;
+
+    let format = u32::from(CF_UNICODETEXT.0);
+    // SAFETY: Clipboard is open and emptied, and `hglobal` is unlocked and contains valid UTF-16.
+    unsafe { SetClipboardData(format, Some(HANDLE(hglobal.0))) }
+        .wrap_err("SetClipboardData(CF_UNICODETEXT) failed")?;
+    // Ownership transferred to Windows on success; do not call `GlobalFree`.
+    owned_mem.disarm();
+    Ok(())
 }
 
 #[cfg(test)]

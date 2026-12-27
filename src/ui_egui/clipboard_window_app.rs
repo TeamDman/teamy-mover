@@ -15,8 +15,9 @@ use crate::clipboard::MAX_HISTORY_ITEMS_DISPLAYED;
 use crate::clipboard::SharedClipboardEntry;
 use crate::clipboard::SharedClipboardStore;
 use crate::clipboard::current_unix_ms;
-use crate::clipboard::default_app_data_dir;
 use crate::mobile_serve::normalize_tailscale_https_origin;
+use crate::paths::default_app_data_dir;
+use crate::paths::display_canonical_path;
 use eframe::egui::Align;
 use eframe::egui::Button;
 use eframe::egui::CentralPanel;
@@ -390,6 +391,67 @@ impl ClipboardWindowApp {
                     self.status_notice = None;
                 }
             }
+        });
+
+        ui.add_space(4.0);
+
+        // Row 3: Active Inbox & configured read-only share count (hover lists all shared folders)
+        let inbox_display = display_canonical_path(self.server_info.config.inbox().path());
+        let read_only_roots: Vec<_> = self
+            .server_info
+            .config
+            .roots()
+            .iter()
+            .filter(|root| !root.is_writable())
+            .collect();
+        let share_summary = match read_only_roots.len() {
+            0 => "Shares: 0 read-only folders".to_owned(),
+            1 => "Shares: 1 read-only folder".to_owned(),
+            count => format!("Shares: {count} read-only folders"),
+        };
+        let share_hover = if read_only_roots.is_empty() {
+            "No read-only share folders configured. Add one with `teamy-mover config share add <dir>`."
+                .to_owned()
+        } else {
+            read_only_roots
+                .iter()
+                .map(|root| {
+                    format!(
+                        "{} ({}): {}",
+                        root.id(),
+                        root.label(),
+                        display_canonical_path(root.path())
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Inbox:").small().color(ClipboardTheme::MUTED));
+            ui.add(
+                Label::new(
+                    RichText::new(truncate_chars(&inbox_display, 64))
+                        .small()
+                        .monospace()
+                        .color(ClipboardTheme::OK),
+                )
+                .truncate(),
+            )
+            .on_hover_text(&inbox_display);
+
+            ui.label(RichText::new("·").small().color(ClipboardTheme::MUTED));
+
+            ui.label(
+                RichText::new(share_summary)
+                    .small()
+                    .color(if read_only_roots.is_empty() {
+                        ClipboardTheme::MUTED
+                    } else {
+                        ClipboardTheme::ACCENT
+                    }),
+            )
+            .on_hover_text(share_hover);
         });
     }
 
