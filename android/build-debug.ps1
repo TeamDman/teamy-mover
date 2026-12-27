@@ -53,8 +53,15 @@ try {
 
     $unsigned = Join-Path $work 'unsigned.apk'
     $aapt2 = Join-Path $tools 'aapt2.exe'
-    Run-Tool $aapt2 @('link','-I',$androidJar,'--manifest',(Join-Path $PSScriptRoot 'AndroidManifest.xml'),
+    $resDir = Join-Path $PSScriptRoot 'res'
+    $linkArgs = @('link','-I',$androidJar,'--manifest',(Join-Path $PSScriptRoot 'AndroidManifest.xml'),
         '--min-sdk-version','26','--target-sdk-version','35','-o',$unsigned)
+    if (Test-Path -LiteralPath $resDir) {
+        $compiledRes = Join-Path $work 'res.zip'
+        Run-Tool $aapt2 @('compile','--dir',$resDir,'-o',$compiledRes)
+        $linkArgs += $compiledRes
+    }
+    Run-Tool $aapt2 $linkArgs
 
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = [System.IO.Compression.ZipFile]::Open($unsigned, [System.IO.Compression.ZipArchiveMode]::Update)
@@ -67,7 +74,7 @@ try {
     $aligned = Join-Path $work 'aligned.apk'
     Run-Tool (Join-Path $tools 'zipalign.exe') @('-f','4',$unsigned,$aligned)
 
-    $apkName = 'teamy-mover-android-0.3.0.apk'
+    $apkName = 'teamy-mover-android-0.3.1.apk'
     $apk = Join-Path $work $apkName
     $signer = Join-Path $tools 'lib/apksigner.jar'
     Run-Tool $java @('-jar',$signer,'sign','--ks',$key,'--ks-key-alias','androiddebugkey',
