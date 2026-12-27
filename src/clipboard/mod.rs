@@ -1,3 +1,4 @@
+mod clipboard_history_availability;
 mod clipboard_history_entry;
 mod clipboard_history_snapshot;
 mod clipboard_sort_mode;
@@ -10,6 +11,7 @@ mod shared_clipboard_store;
 mod windows_clipboard_history;
 
 pub use crate::paths::default_app_data_dir;
+pub use clipboard_history_availability::ClipboardHistoryAvailability;
 pub use clipboard_history_entry::ClipboardHistoryEntry;
 pub use clipboard_history_snapshot::ClipboardHistorySnapshot;
 pub use clipboard_sort_mode::ClipboardSortMode;

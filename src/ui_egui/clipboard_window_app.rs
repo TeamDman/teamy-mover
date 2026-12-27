@@ -8,6 +8,7 @@ use super::screen_rect::ScreenRect;
 use super::win32_window;
 use super::win32_window::WindowDpiGuard;
 use super::window_placement::WindowPlacement;
+use crate::clipboard::ClipboardHistoryAvailability;
 use crate::clipboard::ClipboardHistoryEntry;
 use crate::clipboard::ClipboardSortMode;
 use crate::clipboard::ClipboardUsageStore;
@@ -52,6 +53,8 @@ const DEFAULT_WINDOW_INNER_SIZE: [f32; 2] = [1080.0, 720.0];
 const MIN_WINDOW_INNER_SIZE: [f32; 2] = [660.0, 480.0];
 const WIDE_SPLIT_THRESHOLD_PT: f32 = 880.0;
 const WINDOW_PLACEMENT_SAVE_DEBOUNCE: Duration = Duration::from_millis(750);
+const FOCUS_REFRESH_DELAY: Duration = Duration::from_millis(150);
+const FOCUS_REFRESH_COOLDOWN: Duration = Duration::from_secs(1);
 const MAX_HOVER_TOOLTIP_CHARS: usize = 800;
 
 /// Strip legacy window geometry from `eframe`'s `app.ron` so physical-pixel
@@ -118,6 +121,9 @@ struct ClipboardWindowApp {
     pending_initial_maximize: bool,
     last_zoom_factor: f32,
     last_shared_version: u64,
+    was_focused: bool,
+    pending_focus_refresh_at: Option<Instant>,
+    last_focus_refresh_at: Option<Instant>,
 
     // Interactive UI state
     tailscale_origin_input: String,
@@ -202,6 +208,9 @@ impl ClipboardWindowApp {
             pending_initial_maximize,
             last_zoom_factor: zoom_factor,
             last_shared_version,
+            was_focused: false,
+            pending_focus_refresh_at: None,
+            last_focus_refresh_at: None,
             tailscale_origin_input,
             origin_user_edited: false,
             custom_share_text: String::new(),
@@ -685,16 +694,8 @@ impl ClipboardWindowApp {
                     .size(14.5),
             );
             ui.add_space(6.0);
-            let (badge_text, badge_color) = if worker_state.loading {
-                ("Reading history…", ClipboardTheme::MUTED)
-            } else if worker_state.windows_history_enabled {
-                ("Windows Clipboard History: Enabled", ClipboardTheme::OK)
-            } else {
-                (
-                    "Windows Clipboard History: Off (Win+V to enable)",
-                    ClipboardTheme::WARN,
-                )
-            };
+            let (badge_text, badge_color) =
+                history_availability_badge(worker_state.loading, worker_state.availability);
             ui.label(RichText::new(badge_text).small().color(badge_color));
         });
 
@@ -950,11 +951,43 @@ impl eframe::App for ClipboardWindowApp {
             self.last_zoom_factor = zoom;
             self.dpi_guard.update_zoom_factor(zoom);
         }
-        self.sync_window_placement(Instant::now());
+        let now = Instant::now();
+        self.sync_window_placement(now);
+
+        // Windows requires foreground focus for `Clipboard::GetHistoryItemsAsync()`. Whenever the
+        // window gains focus (including right after startup), schedule a short-debounced refresh
+        // so Windows Clipboard History loads automatically while this window is active.
+        let is_focused = ctx.input(|i| i.viewport().focused.unwrap_or(false));
+        if is_focused && !self.was_focused {
+            let worker_state = self.worker.snapshot();
+            let cooldown_elapsed = self
+                .last_focus_refresh_at
+                .is_none_or(|prev| now.saturating_duration_since(prev) >= FOCUS_REFRESH_COOLDOWN);
+            if worker_state.availability.is_access_denied() || cooldown_elapsed {
+                self.pending_focus_refresh_at = Some(now + FOCUS_REFRESH_DELAY);
+            }
+        } else if !is_focused {
+            self.pending_focus_refresh_at = None;
+        }
+        self.was_focused = is_focused;
+
+        if is_focused
+            && let Some(due) = self.pending_focus_refresh_at
+            && now >= due
+        {
+            self.pending_focus_refresh_at = None;
+            self.last_focus_refresh_at = Some(now);
+            self.worker.request_refresh();
+        }
 
         let current_shared_ver = self.shared_store.version();
         if current_shared_ver == self.last_shared_version {
-            ctx.request_repaint_after(Duration::from_millis(350));
+            let repaint_delay = if self.pending_focus_refresh_at.is_some() {
+                Duration::from_millis(50)
+            } else {
+                Duration::from_millis(350)
+            };
+            ctx.request_repaint_after(repaint_delay);
         } else {
             self.last_shared_version = current_shared_ver;
             ctx.request_repaint();
@@ -1047,6 +1080,29 @@ impl eframe::App for ClipboardWindowApp {
         }
         self.watcher.shutdown();
         self.worker.shutdown();
+    }
+}
+
+fn history_availability_badge(
+    loading: bool,
+    availability: ClipboardHistoryAvailability,
+) -> (&'static str, Color32) {
+    if loading {
+        return ("Reading history…", ClipboardTheme::MUTED);
+    }
+    match availability {
+        ClipboardHistoryAvailability::Enabled
+        | ClipboardHistoryAvailability::EnabledAccessDenied => {
+            ("Windows Clipboard History: Enabled", ClipboardTheme::OK)
+        }
+        ClipboardHistoryAvailability::Disabled => (
+            "Windows Clipboard History: Off (Win+V to enable)",
+            ClipboardTheme::WARN,
+        ),
+        ClipboardHistoryAvailability::QueryFailed => (
+            "Windows Clipboard History: Unavailable",
+            ClipboardTheme::ERR,
+        ),
     }
 }
 

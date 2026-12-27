@@ -1,3 +1,4 @@
+use super::ClipboardHistoryAvailability;
 use super::ClipboardHistoryEntry;
 use super::ClipboardHistorySnapshot;
 use super::MAX_SHARED_CLIPBOARD_TEXT_BYTES;
@@ -74,7 +75,7 @@ pub fn read_windows_clipboard_history() -> ClipboardHistorySnapshot {
     #[cfg(not(windows))]
     {
         ClipboardHistorySnapshot {
-            windows_history_enabled: false,
+            availability: ClipboardHistoryAvailability::Disabled,
             status_note: Some("Windows Clipboard History is only available on Windows.".to_owned()),
             entries: Vec::new(),
         }
@@ -102,15 +103,26 @@ pub(crate) fn merge_current_clipboard_text(
 }
 
 #[cfg(windows)]
-#[expect(
-    clippy::too_many_lines,
-    reason = "Sequential WinRT initialization, status handling, item extraction, and Win32 fallback stay clearer together"
-)]
+fn win32_query_failed_snapshot(status_note: String) -> ClipboardHistorySnapshot {
+    let mut entries = Vec::new();
+    let mut seen_hashes = HashSet::new();
+    merge_current_clipboard_text(
+        &mut entries,
+        &mut seen_hashes,
+        read_win32_clipboard_unicode_text(),
+        current_unix_ms(),
+    );
+    ClipboardHistorySnapshot {
+        availability: ClipboardHistoryAvailability::QueryFailed,
+        status_note: Some(status_note),
+        entries,
+    }
+}
+
+#[cfg(windows)]
 fn read_windows_clipboard_history_platform() -> ClipboardHistorySnapshot {
-    use windows::ApplicationModel::DataTransfer::Clipboard;
-    use windows::ApplicationModel::DataTransfer::ClipboardHistoryItemsResultStatus;
-    use windows::ApplicationModel::DataTransfer::StandardDataFormats;
-    use windows::Win32::System::WinRT::RO_INIT_MULTITHREADED;
+    use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+    use windows::Win32::System::WinRT::RO_INIT_SINGLETHREADED;
     use windows::Win32::System::WinRT::RoInitialize;
     use windows::Win32::System::WinRT::RoUninitialize;
 
@@ -118,22 +130,107 @@ fn read_windows_clipboard_history_platform() -> ClipboardHistorySnapshot {
     impl Drop for RoInitGuard {
         fn drop(&mut self) {
             if self.0 {
-                // SAFETY: Balances a successful `RoInitialize` on this worker thread.
+                // SAFETY: Balances a successful `RoInitialize(RO_INIT_SINGLETHREADED)` on this thread.
                 unsafe { RoUninitialize() };
             }
         }
     }
 
-    // SAFETY: Initializes WinRT MTA on this background thread if not already initialized.
-    let ro_ok = unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok();
-    let _ro_guard = RoInitGuard(ro_ok);
+    // `Windows.ApplicationModel.DataTransfer.Clipboard` is a single-threaded WinRT class;
+    // activating it from MTA fails with 0x8000001D (`RO_E_MULTITHREADED_NOT_SUPPORTED`).
+    // SAFETY: Initializes WinRT STA on this worker thread.
+    match unsafe { RoInitialize(RO_INIT_SINGLETHREADED) } {
+        Ok(()) => {
+            let _ro_guard = RoInitGuard(true);
+            read_windows_clipboard_history_on_sta()
+        }
+        Err(error) if error.code() == RPC_E_CHANGED_MODE => {
+            // Current thread is already initialized in an incompatible apartment (e.g. MTA);
+            // delegate to a short-lived dedicated STA thread so WinRT activation still succeeds.
+            std::thread::Builder::new()
+                .name("teamy-mover-winrt-sta".to_owned())
+                .spawn(read_windows_clipboard_history_on_fresh_sta)
+                .ok()
+                .and_then(|handle| handle.join().ok())
+                .unwrap_or_else(|| {
+                    win32_query_failed_snapshot(
+                        "Could not start STA thread to query Windows Clipboard History.".to_owned(),
+                    )
+                })
+        }
+        Err(error) => {
+            tracing::warn!(%error, "RoInitialize(RO_INIT_SINGLETHREADED) failed");
+            win32_query_failed_snapshot(format!(
+                "Could not initialize Windows Runtime STA for Clipboard History: {error}"
+            ))
+        }
+    }
+}
 
-    let history_enabled = Clipboard::IsHistoryEnabled().unwrap_or(false);
+#[cfg(windows)]
+fn read_windows_clipboard_history_on_fresh_sta() -> ClipboardHistorySnapshot {
+    use windows::Win32::System::WinRT::RO_INIT_SINGLETHREADED;
+    use windows::Win32::System::WinRT::RoInitialize;
+    use windows::Win32::System::WinRT::RoUninitialize;
+
+    struct RoInitGuard(bool);
+    impl Drop for RoInitGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                // SAFETY: Balances a successful `RoInitialize(RO_INIT_SINGLETHREADED)` on this thread.
+                unsafe { RoUninitialize() };
+            }
+        }
+    }
+
+    // SAFETY: Fresh thread with no prior COM/WinRT apartment; initializes WinRT STA.
+    match unsafe { RoInitialize(RO_INIT_SINGLETHREADED) } {
+        Ok(()) => {
+            let _ro_guard = RoInitGuard(true);
+            read_windows_clipboard_history_on_sta()
+        }
+        Err(error) => {
+            tracing::warn!(%error, "RoInitialize(RO_INIT_SINGLETHREADED) failed on STA thread");
+            win32_query_failed_snapshot(format!(
+                "Could not initialize Windows Runtime STA for Clipboard History: {error}"
+            ))
+        }
+    }
+}
+
+#[cfg(windows)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Sequential WinRT STA status handling, item extraction, and Win32 fallback stay clearer together"
+)]
+fn read_windows_clipboard_history_on_sta() -> ClipboardHistorySnapshot {
+    use windows::ApplicationModel::DataTransfer::Clipboard;
+    use windows::ApplicationModel::DataTransfer::ClipboardHistoryItemsResultStatus;
+    use windows::ApplicationModel::DataTransfer::StandardDataFormats;
+
     let mut entries = Vec::new();
     let mut seen_hashes = HashSet::new();
     let mut status_note = None;
 
-    if history_enabled {
+    let mut availability = match Clipboard::IsHistoryEnabled() {
+        Ok(true) => ClipboardHistoryAvailability::Enabled,
+        Ok(false) => {
+            status_note = Some(
+                "Windows Clipboard History is off. Press Win+V to enable it, or copy text while this window is open."
+                    .to_owned(),
+            );
+            ClipboardHistoryAvailability::Disabled
+        }
+        Err(error) => {
+            tracing::warn!(%error, "Clipboard::IsHistoryEnabled() failed");
+            status_note = Some(format!(
+                "Could not query Windows Clipboard History status: {error}"
+            ));
+            ClipboardHistoryAvailability::QueryFailed
+        }
+    };
+
+    if availability.is_enabled() {
         match Clipboard::GetHistoryItemsAsync().and_then(|op| op.join()) {
             Ok(result) => match result.Status() {
                 Ok(ClipboardHistoryItemsResultStatus::Success) => {
@@ -196,14 +293,16 @@ fn read_windows_clipboard_history_platform() -> ClipboardHistorySnapshot {
                     }
                 }
                 Ok(ClipboardHistoryItemsResultStatus::ClipboardHistoryDisabled) => {
+                    availability = ClipboardHistoryAvailability::Disabled;
                     status_note = Some(
                         "Windows Clipboard History is disabled. Press Win+V to enable it; live copies still appear here."
                             .to_owned(),
                     );
                 }
                 Ok(ClipboardHistoryItemsResultStatus::AccessDenied) => {
+                    availability = ClipboardHistoryAvailability::EnabledAccessDenied;
                     status_note = Some(
-                        "Windows denied history access while unfocused. Focus this window and click Refresh."
+                        "Windows denied history access while unfocused. Focus this window to refresh automatically."
                             .to_owned(),
                     );
                 }
@@ -225,18 +324,13 @@ fn read_windows_clipboard_history_platform() -> ClipboardHistorySnapshot {
                 ));
             }
         }
-    } else {
-        status_note = Some(
-            "Windows Clipboard History is off. Press Win+V to enable it, or copy text while this window is open."
-                .to_owned(),
-        );
     }
 
     let current = read_win32_clipboard_unicode_text();
     merge_current_clipboard_text(&mut entries, &mut seen_hashes, current, current_unix_ms());
 
     ClipboardHistorySnapshot {
-        windows_history_enabled: history_enabled,
+        availability,
         status_note,
         entries,
     }
@@ -462,8 +556,69 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn windows_history_reader_executes_without_panicking_and_bounds_entries() {
+    fn windows_history_reader_activates_sta_without_mta_error_and_bounds_entries() {
         let snapshot = read_windows_clipboard_history();
+        assert!(
+            !snapshot.availability.is_query_failed(),
+            "Clipboard::IsHistoryEnabled() must not fail with STA/MTA activation error (0x8000001D); availability={:?}, note={:?}",
+            snapshot.availability,
+            snapshot.status_note
+        );
+        if let Some(ref note) = snapshot.status_note {
+            assert!(
+                !note.contains("8000001D") && !note.contains("8000001d"),
+                "unexpected MTA activation failure: {note}"
+            );
+        }
+        // When Windows user settings have Clipboard History enabled, our STA reader must agree.
+        let reg_enabled = std::process::Command::new("reg")
+            .args([
+                "query",
+                r"HKCU\Software\Microsoft\Clipboard",
+                "/v",
+                "EnableClipboardHistory",
+            ])
+            .output()
+            .is_ok_and(|out| {
+                out.status.success() && String::from_utf8_lossy(&out.stdout).contains("0x1")
+            });
+        if reg_enabled {
+            assert!(
+                snapshot.windows_history_enabled(),
+                "Windows registry reports EnableClipboardHistory=0x1, so STA reader must report enabled; availability={:?}, note={:?}",
+                snapshot.availability,
+                snapshot.status_note
+            );
+        }
         assert!(snapshot.entries.len() <= MAX_HISTORY_ITEMS_READ + 1);
+
+        // Also verify calling from an explicitly MTA-initialized thread falls back to an STA
+        // worker cleanly without 0x8000001D.
+        let mta_snapshot = std::thread::spawn(|| {
+            use windows::Win32::System::WinRT::RO_INIT_MULTITHREADED;
+            use windows::Win32::System::WinRT::RoInitialize;
+            use windows::Win32::System::WinRT::RoUninitialize;
+
+            // SAFETY: Initializes MTA on this isolated test thread to exercise RPC_E_CHANGED_MODE fallback.
+            let inited = unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok();
+            let result = read_windows_clipboard_history();
+            if inited {
+                // SAFETY: Balances `RoInitialize(RO_INIT_MULTITHREADED)` on this test thread.
+                unsafe { RoUninitialize() };
+            }
+            result
+        })
+        .join()
+        .expect("MTA fallback test thread should not panic");
+        assert!(
+            !mta_snapshot.availability.is_query_failed(),
+            "MTA fallback must still succeed via dedicated STA thread; availability={:?}, note={:?}",
+            mta_snapshot.availability,
+            mta_snapshot.status_note
+        );
+        assert_eq!(
+            mta_snapshot.windows_history_enabled(),
+            snapshot.windows_history_enabled()
+        );
     }
 }

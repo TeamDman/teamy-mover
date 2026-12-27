@@ -1,12 +1,13 @@
+use crate::clipboard::ClipboardHistoryAvailability;
 use crate::clipboard::ClipboardHistoryEntry;
 
 /// Thread-safe snapshot of local Windows clipboard history shared between the background worker
 /// and the `egui` render thread.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ClipboardWorkerState {
-    /// Whether Windows Clipboard History (`Win+V`) is currently enabled.
-    pub(crate) windows_history_enabled: bool,
-    /// Optional status hint (for example when Windows History is disabled or unfocused).
+    /// Observed availability of Windows Clipboard History (`Win+V`).
+    pub(crate) availability: ClipboardHistoryAvailability,
+    /// Optional status hint (for example when Windows History is disabled, unfocused, or errored).
     pub(crate) status_note: Option<String>,
     /// Merged, deduplicated local clipboard history items (up to 50) with usage stats populated.
     pub(crate) entries: Vec<ClipboardHistoryEntry>,

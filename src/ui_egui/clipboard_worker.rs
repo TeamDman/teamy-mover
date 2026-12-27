@@ -173,7 +173,7 @@ fn run_worker_loop(
 
                 let merged = collect_entries_with_stats(&mut session_entries, &usage_store);
                 if let Ok(mut guard) = state.lock() {
-                    guard.windows_history_enabled = snapshot.windows_history_enabled;
+                    guard.availability = snapshot.availability;
                     guard.status_note = snapshot.status_note;
                     guard.entries = merged;
                     guard.loading = false;
