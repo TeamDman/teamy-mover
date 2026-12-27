@@ -1,5 +1,6 @@
 use super::MobileServerConfig;
 use super::MobileTransferService;
+use crate::clipboard::SharedClipboardStore;
 use eyre::Context;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -27,6 +28,24 @@ pub async fn run_mobile_http_server(
     config: MobileServerConfig,
     cancellation: &CancellationScope,
 ) -> eyre::Result<()> {
+    run_mobile_http_server_with_clipboard(
+        config,
+        Arc::new(SharedClipboardStore::new()),
+        cancellation,
+    )
+    .await
+}
+
+/// Bind `127.0.0.1:<port>` and serve the authenticated mobile transfer & clipboard HTTP/1.1 API
+/// sharing `clipboard` with an in-process desktop window until cancelled.
+///
+/// # Errors
+/// Returns an error if binding the loopback port or accepting connections fails.
+pub async fn run_mobile_http_server_with_clipboard(
+    config: MobileServerConfig,
+    clipboard: Arc<SharedClipboardStore>,
+    cancellation: &CancellationScope,
+) -> eyre::Result<()> {
     let port = config.port();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
         .await
@@ -39,7 +58,7 @@ pub async fn run_mobile_http_server(
         max_upload_bytes = config.max_upload_bytes(),
         "Teamy Mover mobile transfer server listening on loopback (expose privately via `tailscale serve`)"
     );
-    serve_on_listener(listener, Arc::new(config), cancellation).await
+    serve_on_listener_with_clipboard(listener, Arc::new(config), clipboard, cancellation).await
 }
 
 /// Serve requests on an already-bound [`TcpListener`] (also used directly by integration tests).
@@ -51,7 +70,28 @@ pub async fn serve_on_listener(
     config: Arc<MobileServerConfig>,
     cancellation: &CancellationScope,
 ) -> eyre::Result<()> {
-    let service = Arc::new(MobileTransferService::open(config)?);
+    serve_on_listener_with_clipboard(
+        listener,
+        config,
+        Arc::new(SharedClipboardStore::new()),
+        cancellation,
+    )
+    .await
+}
+
+/// Serve requests on an already-bound [`TcpListener`] backed by a shared [`SharedClipboardStore`].
+///
+/// # Errors
+/// Returns an error if accepting a TCP connection fails.
+pub async fn serve_on_listener_with_clipboard(
+    listener: TcpListener,
+    config: Arc<MobileServerConfig>,
+    clipboard: Arc<SharedClipboardStore>,
+    cancellation: &CancellationScope,
+) -> eyre::Result<()> {
+    let service = Arc::new(MobileTransferService::open_with_clipboard(
+        config, clipboard,
+    )?);
     let slots = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
 
     loop {

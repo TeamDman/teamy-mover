@@ -1,13 +1,17 @@
 use super::MobileBackupCheckRequest;
 use super::MobileBackupCheckResponse;
 use super::MobileBackupCheckResult;
+use super::MobileClipboardListResponse;
 use super::MobileCreateTombstoneRequest;
+use super::MobileDeleteClipboardRequest;
+use super::MobileDeleteClipboardResponse;
 use super::MobileDirEntry;
 use super::MobileInfoResponse;
 use super::MobileListResponse;
 use super::MobileResponseBody;
 use super::MobileReviveRequest;
 use super::MobileServerConfig;
+use super::MobileShareClipboardRequest;
 use super::MobileTombstoneListResponse;
 use super::MobileUploadResponse;
 use super::MobileUploadTombstonedResponse;
@@ -19,6 +23,8 @@ use crate::backup::FileHashBundle;
 use crate::backup::FileStreamHasher;
 use crate::backup::NtfsFileIdentity;
 use crate::backup::normalize_sha256;
+use crate::clipboard::MAX_SHARED_CLIPBOARD_TEXT_BYTES;
+use crate::clipboard::SharedClipboardStore;
 use bytes::Bytes;
 use http_body_util::BodyExt;
 use hyper::Method;
@@ -51,32 +57,53 @@ const STREAM_CHANNEL_DEPTH: usize = 4;
 const MAX_LIST_ENTRIES: usize = 2048;
 const MAX_BACKUP_CHECK_ITEMS: usize = 512;
 const MAX_BACKUP_JSON_BYTES: usize = 1024 * 1024;
+const MAX_CLIPBOARD_JSON_BYTES: usize = 512 * 1024;
 const MAX_CONTROL_JSON_BYTES: usize = 64 * 1024;
 const UPLOAD_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const HEADER_CONTENT_SHA256: &str = "x-content-sha256";
 const HEADER_MEDIA_PAYLOAD_SHA256: &str = "x-media-payload-sha256";
 const HEADER_DEVICE_ID: &str = "x-device-id";
 
-/// Request handler for the authenticated loopback mobile transfer and backup API (`v1`).
+/// Request handler for the authenticated loopback mobile transfer, backup, and clipboard API (`v1`).
 #[derive(Debug)]
 pub struct MobileTransferService {
     config: Arc<MobileServerConfig>,
     ledger: Arc<Mutex<BackupLedgerStore>>,
+    clipboard: Arc<SharedClipboardStore>,
     staging_seq: AtomicU64,
 }
 
 impl MobileTransferService {
-    /// Construct a new transfer service, opening and validating the configured backup ledger.
+    /// Construct a new transfer service, opening and validating the configured backup ledger
+    /// with a fresh in-memory shared clipboard store.
     ///
     /// # Errors
     /// Returns an error if the configured backup ledger cannot be opened or fails schema checks.
     pub fn open(config: Arc<MobileServerConfig>) -> eyre::Result<Self> {
+        Self::open_with_clipboard(config, Arc::new(SharedClipboardStore::new()))
+    }
+
+    /// Construct a new transfer service sharing a live [`SharedClipboardStore`] with the desktop UI.
+    ///
+    /// # Errors
+    /// Returns an error if the configured backup ledger cannot be opened or fails schema checks.
+    pub fn open_with_clipboard(
+        config: Arc<MobileServerConfig>,
+        clipboard: Arc<SharedClipboardStore>,
+    ) -> eyre::Result<Self> {
         let ledger = BackupLedgerStore::open(config.ledger_path())?;
         Ok(Self {
             config,
             ledger: Arc::new(Mutex::new(ledger)),
+            clipboard,
             staging_seq: AtomicU64::new(1),
         })
+    }
+
+    /// Access the live shared clipboard store backing `/v1/clipboard`.
+    #[must_use]
+    pub const fn clipboard(&self) -> &Arc<SharedClipboardStore> {
+        &self.clipboard
     }
 
     /// Dispatch one HTTP/1.1 request.
@@ -100,7 +127,15 @@ impl MobileTransferService {
             (Method::GET, "/v1/backup/tombstones") => self.handle_list_tombstones(&query).await,
             (Method::POST, "/v1/backup/tombstones") => self.handle_create_tombstone(request).await,
             (Method::POST, "/v1/backup/revive") => self.handle_revive_tombstone(request).await,
-            (Method::GET | Method::POST, _) => error_response(StatusCode::NOT_FOUND, "not found"),
+            (Method::GET, "/v1/clipboard") => self.handle_list_clipboard(),
+            (Method::POST, "/v1/clipboard") => self.handle_share_clipboard(request).await,
+            (Method::DELETE, "/v1/clipboard") => self.handle_delete_clipboard_query(&query),
+            (Method::POST, "/v1/clipboard/delete") => {
+                self.handle_delete_clipboard_post(request).await
+            }
+            (Method::GET | Method::POST | Method::DELETE, _) => {
+                error_response(StatusCode::NOT_FOUND, "not found")
+            }
             _ => error_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed"),
         }
     }
@@ -128,8 +163,123 @@ impl MobileTransferService {
                 .map(super::MobileShareRoot::info)
                 .collect(),
             backup_enabled: true,
+            clipboard_enabled: true,
         };
         json_response(StatusCode::OK, &payload)
+    }
+
+    fn handle_list_clipboard(&self) -> Response<MobileResponseBody> {
+        let payload = MobileClipboardListResponse {
+            version: 1,
+            items: self.clipboard.list(),
+        };
+        json_response(StatusCode::OK, &payload)
+    }
+
+    async fn handle_share_clipboard(
+        &self,
+        request: Request<Incoming>,
+    ) -> Response<MobileResponseBody> {
+        let body = match collect_json_body(request.into_body(), MAX_CLIPBOARD_JSON_BYTES).await {
+            Ok(bytes) => bytes,
+            Err((status, msg)) => return error_response(status, &msg),
+        };
+        let payload: MobileShareClipboardRequest = match facet_json::from_slice(&body) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    &format!("invalid clipboard share payload: {err}"),
+                );
+            }
+        };
+        if payload.version != 1 {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "unsupported clipboard protocol version",
+            );
+        }
+        if payload.text.len() > MAX_SHARED_CLIPBOARD_TEXT_BYTES {
+            return error_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "clipboard text exceeds maximum of 256 KiB",
+            );
+        }
+        let source = payload.source.as_deref().unwrap_or("phone");
+        match self
+            .clipboard
+            .share(payload.text, source, payload.label.as_deref())
+        {
+            Ok(entry) => {
+                tracing::info!(
+                    clipboard_id = %entry.id,
+                    source = %entry.source,
+                    bytes = entry.text.len(),
+                    "Published intentionally shared clipboard entry"
+                );
+                json_response(StatusCode::CREATED, &entry)
+            }
+            Err(err) => error_response(StatusCode::BAD_REQUEST, &err.to_string()),
+        }
+    }
+
+    fn handle_delete_clipboard_query(&self, query: &str) -> Response<MobileResponseBody> {
+        let Ok(params) = parse_query(query) else {
+            return error_response(StatusCode::BAD_REQUEST, "invalid query encoding");
+        };
+        let Some(id) = query_param(&params, "id").map(str::trim) else {
+            return error_response(StatusCode::BAD_REQUEST, "missing id parameter");
+        };
+        if id.is_empty() || id.len() > 128 {
+            return error_response(StatusCode::BAD_REQUEST, "invalid clipboard id");
+        }
+        let removed = self.clipboard.remove(id);
+        json_response(
+            StatusCode::OK,
+            &MobileDeleteClipboardResponse {
+                version: 1,
+                id: id.to_owned(),
+                removed,
+            },
+        )
+    }
+
+    async fn handle_delete_clipboard_post(
+        &self,
+        request: Request<Incoming>,
+    ) -> Response<MobileResponseBody> {
+        let body = match collect_json_body(request.into_body(), MAX_CONTROL_JSON_BYTES).await {
+            Ok(bytes) => bytes,
+            Err((status, msg)) => return error_response(status, &msg),
+        };
+        let payload: MobileDeleteClipboardRequest = match facet_json::from_slice(&body) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    &format!("invalid clipboard delete payload: {err}"),
+                );
+            }
+        };
+        if payload.version != 1 {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "unsupported clipboard protocol version",
+            );
+        }
+        let id = payload.id.trim();
+        if id.is_empty() || id.len() > 128 {
+            return error_response(StatusCode::BAD_REQUEST, "invalid clipboard id");
+        }
+        let removed = self.clipboard.remove(id);
+        json_response(
+            StatusCode::OK,
+            &MobileDeleteClipboardResponse {
+                version: 1,
+                id: id.to_owned(),
+                removed,
+            },
+        )
     }
 
     async fn handle_list(&self, query: &str) -> Response<MobileResponseBody> {

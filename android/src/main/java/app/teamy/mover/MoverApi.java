@@ -164,6 +164,104 @@ final class MoverApi {
         return getJson(query);
     }
 
+    JSONObject listClipboard() throws Exception {
+        return getJson("/v1/clipboard");
+    }
+
+    JSONObject shareClipboard(String text, String label) throws Exception {
+        if (text == null || text.trim().isEmpty()) {
+            throw new IllegalArgumentException("Clipboard text is empty.");
+        }
+        JSONObject req = new JSONObject();
+        req.put("version", 1);
+        req.put("text", text);
+        req.put("source", "phone");
+        if (label != null && !label.trim().isEmpty()) {
+            req.put("label", label.trim());
+        }
+        return postJson("/v1/clipboard", req, 201);
+    }
+
+    JSONObject deleteClipboard(String id) throws Exception {
+        if (id == null || id.trim().isEmpty()) {
+            throw new IllegalArgumentException("Clipboard entry ID is required.");
+        }
+        return deleteJson("/v1/clipboard?id=" + percentEncode(id.trim()));
+    }
+
+    static String extractOpenableUrl(String raw) {
+        if (raw == null) return null;
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty() || trimmed.length() > 2048) return null;
+        for (int i = 0; i < trimmed.length(); i++) {
+            char c = trimmed.charAt(i);
+            if (Character.isWhitespace(c) || Character.isISOControl(c)) {
+                return null;
+            }
+        }
+        String lower = trimmed.toLowerCase(Locale.ROOT);
+        boolean webUrl = lower.startsWith("https://") || lower.startsWith("http://");
+        boolean customLink = lower.startsWith("teamy-broker-connect://") || lower.startsWith("teamy-mover://");
+        if (!webUrl && !customLink) {
+            return null;
+        }
+        try {
+            URI uri = URI.create(trimmed);
+            if (webUrl) {
+                return (uri.getHost() != null && !uri.getHost().isEmpty()) ? trimmed : null;
+            }
+            String ssp = uri.getRawSchemeSpecificPart();
+            return (ssp != null && ssp.length() > 2) ? trimmed : null;
+        } catch (IllegalArgumentException ex) {
+            return null;
+        }
+    }
+
+    static String formatRelativeAge(long timestampMs, long nowMs) {
+        if (timestampMs <= 0L) return "unknown";
+        long diffSecs = Math.max(0L, (nowMs - timestampMs) / 1000L);
+        if (diffSecs < 10L) return "just now";
+        if (diffSecs < 60L) return diffSecs + "s ago";
+        if (diffSecs < 3600L) return (diffSecs / 60L) + "m ago";
+        if (diffSecs < 86400L) return (diffSecs / 3600L) + "h ago";
+        return (diffSecs / 86400L) + "d ago";
+    }
+
+    static String clipboardPreview(String raw, int maxChars) {
+        if (raw == null || maxChars <= 0) return "";
+        StringBuilder out = new StringBuilder();
+        boolean prevWs = true;
+        boolean truncated = false;
+        for (int i = 0; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            if (Character.isWhitespace(c)) {
+                if (!prevWs) {
+                    if (out.length() >= maxChars) {
+                        truncated = true;
+                        break;
+                    }
+                    out.append(' ');
+                    prevWs = true;
+                }
+            } else if (!Character.isISOControl(c)) {
+                if (out.length() >= maxChars) {
+                    truncated = true;
+                    break;
+                }
+                out.append(c);
+                prevWs = false;
+            }
+        }
+        String clean = out.toString().trim();
+        if (truncated) {
+            if (clean.length() >= maxChars) {
+                clean = clean.substring(0, Math.max(0, maxChars - 1));
+            }
+            return clean + "…";
+        }
+        return clean;
+    }
+
     JSONObject checkBackupBatch(JSONArray items) throws Exception {
         JSONObject req = new JSONObject();
         req.put("version", 1);
@@ -322,6 +420,21 @@ final class MoverApi {
 
     private JSONObject getJson(String path) throws Exception {
         HttpsURLConnection conn = open(path, "GET", 8000, 15000);
+        conn.setRequestProperty("Accept", "application/json");
+        try {
+            int code = conn.getResponseCode();
+            if (code == 401 || code == 403) throw new IOException("Desktop rejected the transfer token.");
+            if (code != 200) {
+                throw new IOException(readServerError(conn, code));
+            }
+            return readJsonBody(conn.getInputStream());
+        } finally {
+            conn.disconnect();
+        }
+    }
+
+    private JSONObject deleteJson(String path) throws Exception {
+        HttpsURLConnection conn = open(path, "DELETE", 8000, 15000);
         conn.setRequestProperty("Accept", "application/json");
         try {
             int code = conn.getResponseCode();

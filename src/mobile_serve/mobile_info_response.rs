@@ -16,4 +16,7 @@ pub struct MobileInfoResponse {
     /// Indicates that `/v1/backup/*` idempotency and tombstone endpoints are enabled.
     #[facet(default)]
     pub backup_enabled: bool,
+    /// Indicates that `/v1/clipboard` intentional clipboard sharing endpoints are enabled.
+    #[facet(default)]
+    pub clipboard_enabled: bool,
 }

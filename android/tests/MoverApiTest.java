@@ -22,12 +22,46 @@ public final class MoverApiTest {
 
         testJpegPayloadHashMatchesRust();
         testMimeTypeGuessing();
+        testClipboardHelpers();
         System.out.println("MoverApiTest passed.");
+    }
+
+    private static void testClipboardHelpers() {
+        assertEquals("https://example.org/docs?q=1",
+                MoverApi.extractOpenableUrl("  https://example.org/docs?q=1  "), "https link");
+        assertEquals("http://127.0.0.1:7356",
+                MoverApi.extractOpenableUrl("http://127.0.0.1:7356"), "http link");
+        assertEquals("teamy-broker-connect://pair/abc123",
+                MoverApi.extractOpenableUrl("teamy-broker-connect://pair/abc123"), "broker deep link");
+        if (MoverApi.extractOpenableUrl("javascript:alert(1)") != null) {
+            throw new AssertionError("javascript: URL must not be openable");
+        }
+        if (MoverApi.extractOpenableUrl("https://example.org two words") != null) {
+            throw new AssertionError("text with spaces must not be openable");
+        }
+        if (MoverApi.extractOpenableUrl("plain connection string") != null) {
+            throw new AssertionError("plain text must not be openable");
+        }
+        if (MoverApi.extractOpenableUrl("https://") != null) {
+            throw new AssertionError("hostless https:// must not be openable");
+        }
+
+        long now = 1_750_000_000_000L;
+        assertEquals("just now", MoverApi.formatRelativeAge(now - 2_000L, now), "age just now");
+        assertEquals("35s ago", MoverApi.formatRelativeAge(now - 35_000L, now), "age secs");
+        assertEquals("7m ago", MoverApi.formatRelativeAge(now - 420_000L, now), "age mins");
+        assertEquals("3h ago", MoverApi.formatRelativeAge(now - 10_800_000L, now), "age hours");
+        assertEquals("2d ago", MoverApi.formatRelativeAge(now - 172_800_000L, now), "age days");
+        assertEquals("unknown", MoverApi.formatRelativeAge(0L, now), "age unknown");
+
+        assertEquals("hello world", MoverApi.clipboardPreview("  hello\r\n\tworld ", 40), "preview collapse");
+        assertEquals("abcd…", MoverApi.clipboardPreview("abcdefghij", 5), "preview truncate");
+        assertEquals("clip-0123456789abcdef", MoverApi.percentEncode("clip-0123456789abcdef"), "clip id encode");
     }
 
     private static void testMimeTypeGuessing() {
         assertEquals("application/vnd.android.package-archive",
-                LocalDocuments.guessMimeType("teamy-mover-android-0.2.1.apk"), "apk mime");
+                LocalDocuments.guessMimeType("teamy-mover-android-0.3.0.apk"), "apk mime");
         assertEquals("image/jpeg", LocalDocuments.guessMimeType("20230212_072350.JPG"), "jpg mime");
         assertEquals("image/png", LocalDocuments.guessMimeType("screenshot.png"), "png mime");
         assertEquals("video/mp4", LocalDocuments.guessMimeType("clip.mp4"), "mp4 mime");

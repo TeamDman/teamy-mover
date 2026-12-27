@@ -3,6 +3,7 @@
 
 pub mod backup;
 pub mod cli;
+pub mod clipboard;
 pub mod cross_device;
 pub mod delete;
 mod elapsed_duration;
@@ -13,6 +14,7 @@ pub mod reconcile;
 pub mod terminal;
 pub mod transfer;
 pub mod ui;
+pub mod ui_egui;
 #[cfg(windows)]
 mod windows_startup;
 

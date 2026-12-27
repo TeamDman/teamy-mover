@@ -178,6 +178,92 @@ impl MobileServerConfig {
     pub fn authorize_bearer(&self, candidate_token: &[u8]) -> bool {
         constant_time_eq_64(&self.token, candidate_token)
     }
+
+    /// Format a one-line Android connection string (`teamy-mover:v1 <https-origin> <64-hex>`)
+    /// when the user explicitly clicks Copy Connection String in the desktop UI.
+    ///
+    /// Returns `None` if `https_origin` is not a clean `https://*.ts.net[:port]` origin.
+    #[must_use]
+    pub fn connection_string(&self, https_origin: &str) -> Option<String> {
+        let normalized = normalize_tailscale_https_origin(https_origin)?;
+        let token_str = std::str::from_utf8(&self.token).ok()?;
+        Some(format!("teamy-mover:v1 {normalized} {token_str}"))
+    }
+
+    /// Ensure a private 64-hex bearer token file exists at `path`, creating one with OS CSPRNG
+    /// entropy if absent.
+    ///
+    /// # Errors
+    /// Returns an error if directories cannot be created, random generation fails, or the
+    /// existing file is unreadable/invalid.
+    pub fn ensure_token_file(path: &Path) -> eyre::Result<()> {
+        if path.exists() {
+            let _ = load_bearer_token(path)?;
+            return Ok(());
+        }
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).with_context(|| {
+                format!(
+                    "could not create parent directory for bearer token file {}",
+                    parent.display()
+                )
+            })?;
+        }
+        let mut entropy = [0_u8; 32];
+        getrandom::fill(&mut entropy)
+            .map_err(|err| eyre::eyre!("could not generate random bearer token: {err}"))?;
+        let mut hex = String::with_capacity(64);
+        for byte in entropy {
+            use std::fmt::Write;
+            let _ = write!(&mut hex, "{byte:02x}");
+        }
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .and_then(|mut file| std::io::Write::write_all(&mut file, hex.as_bytes()))
+            .with_context(|| format!("could not write bearer token file {}", path.display()))?;
+        Ok(())
+    }
+}
+
+/// Validate and normalize a Tailscale HTTPS origin (`https://<host>.ts.net[:port]`).
+#[must_use]
+pub fn normalize_tailscale_https_origin(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let rest = trimmed.strip_prefix("https://")?;
+    if rest.is_empty()
+        || rest.contains('/')
+        || rest.contains('?')
+        || rest.contains('#')
+        || rest.contains('@')
+        || rest.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    let (host, port_part) = match rest.rsplit_once(':') {
+        Some((h, p)) => {
+            let port: u16 = p.parse().ok()?;
+            if port == 0 {
+                return None;
+            }
+            (h, Some(port))
+        }
+        None => (rest, None),
+    };
+    let lower_host = host.to_ascii_lowercase();
+    if !lower_host.ends_with(".ts.net")
+        || lower_host.len() <= ".ts.net".len()
+        || !lower_host
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
+    {
+        return None;
+    }
+    match port_part {
+        Some(port) => Some(format!("https://{lower_host}:{port}")),
+        None => Some(format!("https://{lower_host}")),
+    }
 }
 
 fn load_bearer_token(path: &Path) -> eyre::Result<[u8; 64]> {
@@ -210,4 +296,58 @@ fn constant_time_eq_64(expected: &[u8; 64], candidate: &[u8]) -> bool {
         diff |= lhs ^ rhs.to_ascii_lowercase();
     }
     std::hint::black_box(diff) == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn normalizes_tailscale_origins_and_formats_connection_string() -> eyre::Result<()> {
+        assert_eq!(
+            normalize_tailscale_https_origin("https://Desktop.Tailnet.ts.net:8444/").as_deref(),
+            Some("https://desktop.tailnet.ts.net:8444")
+        );
+        assert_eq!(
+            normalize_tailscale_https_origin("https://peer.tailnet.ts.net").as_deref(),
+            Some("https://peer.tailnet.ts.net")
+        );
+        assert_eq!(
+            normalize_tailscale_https_origin("http://peer.tailnet.ts.net:8444"),
+            None
+        );
+        assert_eq!(
+            normalize_tailscale_https_origin("https://example.com:8444"),
+            None
+        );
+        assert_eq!(
+            normalize_tailscale_https_origin("https://peer.tailnet.ts.net/extra"),
+            None
+        );
+
+        let tmp = TempDir::new()?;
+        let inbox = tmp.path().join("inbox");
+        fs::create_dir_all(&inbox)?;
+        let token_path = tmp.path().join("clipboard.token");
+        MobileServerConfig::ensure_token_file(&token_path)?;
+        let first_token = fs::read_to_string(&token_path)?;
+        assert_eq!(first_token.len(), 64);
+        assert!(first_token.bytes().all(|b| b.is_ascii_hexdigit()));
+
+        // Calling ensure_token_file again preserves the existing valid token.
+        MobileServerConfig::ensure_token_file(&token_path)?;
+        assert_eq!(fs::read_to_string(&token_path)?, first_token);
+
+        let cfg = MobileServerConfig::load(&inbox, &[], &token_path, 7356, 64, None, None)?;
+        let conn = cfg
+            .connection_string("https://desktop.tailnet.ts.net:8444")
+            .unwrap();
+        assert_eq!(
+            conn,
+            format!("teamy-mover:v1 https://desktop.tailnet.ts.net:8444 {first_token}")
+        );
+        assert_eq!(cfg.connection_string("https://example.com"), None);
+        Ok(())
+    }
 }

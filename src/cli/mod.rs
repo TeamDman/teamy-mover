@@ -1,4 +1,5 @@
 pub mod backup;
+pub mod clipboard;
 pub mod cross_device;
 pub mod delete;
 pub mod facet_shape;
@@ -10,6 +11,7 @@ pub mod serve;
 pub mod transfer;
 
 use crate::cli::backup::BackupArgs;
+use crate::cli::clipboard::ClipboardArgs;
 use crate::cli::cross_device::CrossDeviceArgs;
 use crate::cli::delete::DeleteArgs;
 use crate::cli::global_args::GlobalArgs;
@@ -62,6 +64,7 @@ impl Cli {
                 transfer::TransferCommand::ValidateManifest(_) => Ok(None),
             },
             Command::Backup(_)
+            | Command::Clipboard(_)
             | Command::CrossDevice(_)
             | Command::Plan(_)
             | Command::Reconcile(_)
@@ -80,6 +83,7 @@ impl Cli {
                 delete::DeleteCommand::Plan(_) | delete::DeleteCommand::RecycleBin(_) => false,
             },
             Command::Backup(_)
+            | Command::Clipboard(_)
             | Command::CrossDevice(_)
             | Command::Plan(_)
             | Command::Reconcile(_)
@@ -96,26 +100,30 @@ impl Cli {
         terminal_logging: TerminalLoggingHandle,
         cancellation_scope: CancellationScope,
     ) -> eyre::Result<CliOutput> {
-        let direct_sender = matches!(&self.command, Command::Transfer(transfer)
-            if matches!(&transfer.command, transfer::TransferCommand::Send(args)
-                if args.connect_config.is_some() && !args.verify_only));
-        let direct_receiver = matches!(&self.command, Command::Transfer(transfer)
-            if matches!(&transfer.command, transfer::TransferCommand::Receive(args)
-                if args.config_file.is_some() && !args.validate_only));
-        let mut builder = if direct_sender || direct_receiver {
-            tokio::runtime::Builder::new_current_thread()
-        } else {
-            tokio::runtime::Builder::new_multi_thread()
-        };
-        let runtime = builder
-            .enable_all()
-            .build()
-            .wrap_err("Failed to build tokio runtime")?;
-        runtime.block_on(async move {
-            self.command
-                .invoke(&terminal_logging, cancellation_scope)
-                .await
-        })
+        match self.command {
+            Command::Clipboard(args) => args.invoke_window(&cancellation_scope),
+            Command::Serve(args) if args.ui => args.invoke_with_ui(&cancellation_scope),
+            other => {
+                let direct_sender = matches!(&other, Command::Transfer(transfer)
+                    if matches!(&transfer.command, transfer::TransferCommand::Send(args)
+                        if args.connect_config.is_some() && !args.verify_only));
+                let direct_receiver = matches!(&other, Command::Transfer(transfer)
+                    if matches!(&transfer.command, transfer::TransferCommand::Receive(args)
+                        if args.config_file.is_some() && !args.validate_only));
+                let mut builder = if direct_sender || direct_receiver {
+                    tokio::runtime::Builder::new_current_thread()
+                } else {
+                    tokio::runtime::Builder::new_multi_thread()
+                };
+                let runtime = builder
+                    .enable_all()
+                    .build()
+                    .wrap_err("Failed to build tokio runtime")?;
+                runtime.block_on(async move {
+                    other.invoke(&terminal_logging, cancellation_scope).await
+                })
+            }
+        }
     }
 }
 
@@ -133,6 +141,8 @@ pub enum Command {
     Transfer(TransferArgs),
     /// Serve an authenticated loopback inbox and browseable folders for the Android client.
     Serve(ServeArgs),
+    /// Open the desktop clipboard-sharing window for intentionally sharing Windows clipboard items with your phone.
+    Clipboard(ClipboardArgs),
     /// Manage the append-only photo/file backup receipt and tombstone ledger.
     Backup(BackupArgs),
     /// Create and dry-run cross-device copy plans with explicit NTFS ADS policies.
@@ -148,6 +158,7 @@ impl Command {
             Self::Delete(_) => "delete",
             Self::Transfer(_) => "transfer",
             Self::Serve(_) => "serve",
+            Self::Clipboard(_) => "clipboard",
             Self::Backup(_) => "backup",
             Self::CrossDevice(_) => "cross-device",
         }
@@ -167,6 +178,7 @@ impl Command {
             Command::Delete(args) => args.invoke(terminal_logging, &cancellation_scope).await,
             Command::Transfer(args) => args.invoke().await,
             Command::Serve(args) => args.invoke(&cancellation_scope).await,
+            Command::Clipboard(args) => args.invoke_window(&cancellation_scope),
             Command::Backup(args) => args.invoke(&cancellation_scope).await,
             Command::CrossDevice(args) => args.invoke(),
         }

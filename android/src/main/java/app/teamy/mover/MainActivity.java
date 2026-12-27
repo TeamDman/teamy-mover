@@ -74,7 +74,7 @@ public final class MainActivity extends Activity {
 
     private static final String ACTION_INSTALL_RESULT = "app.teamy.mover.INSTALL_RESULT";
 
-    private enum Tab { CONNECT, PHONE, DESKTOP, BACKUP }
+    private enum Tab { CONNECT, PHONE, DESKTOP, CLIPBOARD, BACKUP }
 
     private static final class RecentDownload {
         final String name;
@@ -145,6 +145,11 @@ public final class MainActivity extends Activity {
     private JSONArray remoteEntries = new JSONArray();
     private String remoteStatus = "";
     private boolean remoteLoading;
+
+    // Intentionally shared clipboard state
+    private JSONArray clipboardItems = new JSONArray();
+    private String clipboardStatus = "";
+    private boolean clipboardLoading;
 
     // Live transfer bar state
     private boolean transferBusy;
@@ -477,6 +482,7 @@ public final class MainActivity extends Activity {
                     activeTab = pendingUploads.isEmpty() ? Tab.DESKTOP : Tab.PHONE;
                     render();
                     loadRemoteFolder();
+                    loadClipboardItems(false);
                 });
             } catch (Exception ex) {
                 runOnUiThread(() -> {
@@ -551,6 +557,8 @@ public final class MainActivity extends Activity {
             contentHost.addView(divider, new LinearLayout.LayoutParams(dp(1), -1));
             LinearLayout right = buildDesktopPane();
             contentHost.addView(right, new LinearLayout.LayoutParams(0, -1, 1));
+        } else if (activeTab == Tab.CLIPBOARD) {
+            contentHost.addView(buildClipboardPane(), new LinearLayout.LayoutParams(-1, -1));
         } else if (activeTab == Tab.BACKUP) {
             contentHost.addView(buildBackupPane(), new LinearLayout.LayoutParams(-1, -1));
         } else if (activeTab == Tab.PHONE) {
@@ -671,6 +679,15 @@ public final class MainActivity extends Activity {
             if (remoteEntries.length() == 0 && !remoteLoading) loadRemoteFolder();
         }), new LinearLayout.LayoutParams(0, dp(48), 1));
 
+        String clipTitle = clipboardItems.length() > 0
+                ? "Clip (" + clipboardItems.length() + ")"
+                : "Clipboard";
+        bar.addView(bottomNavButton(clipTitle, activeTab == Tab.CLIPBOARD, api != null, () -> {
+            activeTab = Tab.CLIPBOARD;
+            render();
+            loadClipboardItems(true);
+        }), new LinearLayout.LayoutParams(0, dp(48), 1));
+
         int tombCount = countBackupStatus("tombstoned");
         int missCount = countBackupStatus("missing");
         String backupTitle = tombCount > 0 ? "Backup (!" + tombCount + ")"
@@ -693,7 +710,10 @@ public final class MainActivity extends Activity {
         Button b = new Button(this, null, android.R.attr.borderlessButtonStyle);
         b.setText(text);
         b.setAllCaps(false);
-        b.setTextSize(14);
+        b.setSingleLine(true);
+        b.setEllipsize(TextUtils.TruncateAt.END);
+        b.setTextSize(12);
+        b.setPadding(dp(2), 0, dp(2), 0);
         b.setTypeface(null, selected ? Typeface.BOLD : Typeface.NORMAL);
         b.setTextColor(!enabled ? 0xff5a6a7d : (selected ? TEAL : FG));
         b.setEnabled(enabled);
@@ -831,6 +851,8 @@ public final class MainActivity extends Activity {
                 address = "";
                 api = null;
                 serverInfo = null;
+                clipboardItems = new JSONArray();
+                clipboardStatus = "";
                 renderWithConnectMessage("Saved connection removed.");
             }), marginTop(dp(6)));
         }
@@ -1057,6 +1079,279 @@ public final class MainActivity extends Activity {
             listBox.addView(row, marginBottom(dp(5)));
         }
         return pane;
+    }
+
+    private LinearLayout buildClipboardPane() {
+        LinearLayout pane = column();
+        pane.setPadding(dp(12), dp(10), dp(12), dp(8));
+
+        LinearLayout header = row();
+        TextView title = label("Shared Clipboard", 15, TEAL);
+        title.setTypeface(null, Typeface.BOLD);
+        header.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
+        header.addView(compactButton("↻ Refresh", () -> loadClipboardItems(true)));
+        pane.addView(header);
+
+        // Explicit user-triggered share actions
+        LinearLayout actionCard = card();
+        Button sharePhoneBtn = actionButton(
+                "Share Phone Clipboard to Desktop",
+                TEAL,
+                BG,
+                this::shareCurrentPhoneClipboard);
+        actionCard.addView(sharePhoneBtn);
+
+        LinearLayout customRow = row();
+        customRow.setPadding(0, dp(6), 0, 0);
+        final EditText customInput = input(
+                "Or type/paste custom snippet to share…",
+                "",
+                InputType.TYPE_CLASS_TEXT);
+        customRow.addView(customInput, new LinearLayout.LayoutParams(0, -2, 1));
+        Button sendCustomBtn = compactButton("Send", () -> {
+            String text = customInput.getText().toString();
+            if (text.trim().isEmpty()) {
+                toast("Enter text to share first.");
+                return;
+            }
+            customInput.setText("");
+            shareTextToDesktop(text, null);
+        });
+        sendCustomBtn.setTextColor(GREEN);
+        customRow.addView(sendCustomBtn);
+        actionCard.addView(customRow);
+
+        actionCard.addView(label(
+                "Strictly intentional: nothing is synced automatically. Tap Share on desktop or above to publish an item.",
+                12, MUTED));
+        pane.addView(actionCard, marginBottom(dp(8)));
+
+        if (!clipboardStatus.isEmpty()) {
+            pane.addView(label(clipboardStatus, 12, clipboardStatus.startsWith("Error") ? RED : MUTED));
+        }
+
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout listBox = column();
+        scroll.addView(listBox);
+        pane.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+
+        if (!clipboardLoading && clipboardItems.length() == 0) {
+            LinearLayout empty = card();
+            empty.addView(label("No shared clipboard items yet.", 14, FG));
+            empty.addView(label(
+                    "Open Teamy Mover on desktop and click Share on any Windows clipboard history item, "
+                    + "or tap 'Share Phone Clipboard to Desktop' above.",
+                    12, MUTED));
+            listBox.addView(empty);
+            return pane;
+        }
+
+        long nowMs = System.currentTimeMillis();
+        for (int i = 0; i < clipboardItems.length(); i++) {
+            JSONObject item = clipboardItems.optJSONObject(i);
+            if (item == null) continue;
+            final String id = item.optString("id", "");
+            final String text = item.optString("text", "");
+            final String source = item.optString("source", "desktop");
+            final String itemLabel = item.optString("label", "");
+            final long sharedAtMs = item.optLong("shared_at_unix_ms", 0L);
+            final String openableUrl = MoverApi.extractOpenableUrl(text);
+
+            LinearLayout itemCard = column();
+            itemCard.setBackgroundColor(PANEL);
+            itemCard.setPadding(dp(12), dp(10), dp(12), dp(8));
+
+            LinearLayout metaRow = row();
+            boolean fromPhone = "phone".equalsIgnoreCase(source);
+            String dirText = fromPhone ? "Phone → Desktop" : "Desktop → Phone";
+            TextView dirView = label(dirText, 12, fromPhone ? AMBER : TEAL);
+            dirView.setTypeface(null, Typeface.BOLD);
+            dirView.setPadding(0, 0, dp(8), 0);
+            metaRow.addView(dirView);
+
+            String metaSuffix = (itemLabel.isEmpty() ? "" : itemLabel + " · ")
+                    + MoverApi.formatRelativeAge(sharedAtMs, nowMs)
+                    + " · " + text.length() + " chars";
+            TextView metaView = label(metaSuffix, 12, MUTED);
+            metaView.setSingleLine(true);
+            metaView.setEllipsize(TextUtils.TruncateAt.END);
+            metaView.setPadding(0, 0, 0, 0);
+            metaRow.addView(metaView, new LinearLayout.LayoutParams(0, -2, 1));
+            itemCard.addView(metaRow);
+
+            TextView textView = label(text, 13, FG);
+            textView.setTypeface(Typeface.MONOSPACE);
+            textView.setMaxLines(4);
+            textView.setEllipsize(TextUtils.TruncateAt.END);
+            textView.setPadding(0, dp(4), 0, dp(6));
+            textView.setOnClickListener(v -> showFullClipboardDialog(text, dirText, openableUrl));
+            itemCard.addView(textView);
+
+            LinearLayout btnRow = row();
+            Button copyBtn = compactButton("Copy", () -> copyTextToPhoneClipboard(text));
+            copyBtn.setTextColor(TEAL);
+            btnRow.addView(copyBtn);
+
+            if (openableUrl != null) {
+                Button openBtn = compactButton("Open", () -> openSharedLink(openableUrl));
+                openBtn.setTextColor(GREEN);
+                btnRow.addView(openBtn);
+            }
+
+            View spacer = new View(this);
+            btnRow.addView(spacer, new LinearLayout.LayoutParams(0, dp(1), 1));
+
+            Button removeBtn = compactButton("Remove", () -> deleteSharedClipboardItem(id));
+            removeBtn.setTextColor(RED);
+            btnRow.addView(removeBtn);
+
+            itemCard.addView(btnRow);
+            listBox.addView(itemCard, marginBottom(dp(8)));
+        }
+        return pane;
+    }
+
+    private void showFullClipboardDialog(final String text, String heading, final String openableUrl) {
+        AlertDialog.Builder builder = new AlertDialog.Builder(this)
+                .setTitle(heading)
+                .setMessage(text)
+                .setNegativeButton("Close", null)
+                .setPositiveButton("Copy", (d, w) -> copyTextToPhoneClipboard(text));
+        if (openableUrl != null) {
+            builder.setNeutralButton("Open", (d, w) -> openSharedLink(openableUrl));
+        }
+        builder.show();
+    }
+
+    private void copyTextToPhoneClipboard(String text) {
+        ClipboardManager cm = getSystemService(ClipboardManager.class);
+        if (cm == null) {
+            toast("Clipboard service unavailable.");
+            return;
+        }
+        cm.setPrimaryClip(ClipData.newPlainText("Teamy Mover", text));
+        toast("Copied to phone clipboard.");
+    }
+
+    private void openSharedLink(String url) {
+        try {
+            Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(intent);
+        } catch (ActivityNotFoundException ex) {
+            toast("No app installed to open this link.");
+        } catch (Exception ex) {
+            toast("Could not open link: " + describeError(ex));
+        }
+    }
+
+    private void shareCurrentPhoneClipboard() {
+        if (api == null) {
+            toast("Connect to desktop first.");
+            return;
+        }
+        ClipboardManager cm = getSystemService(ClipboardManager.class);
+        ClipData clip = cm == null ? null : cm.getPrimaryClip();
+        if (clip == null || clip.getItemCount() == 0) {
+            toast("Phone clipboard is empty.");
+            return;
+        }
+        CharSequence raw = clip.getItemAt(0).coerceToText(this);
+        String text = raw == null ? "" : raw.toString();
+        if (text.trim().isEmpty()) {
+            toast("Phone clipboard does not contain text.");
+            return;
+        }
+        shareTextToDesktop(text, null);
+    }
+
+    private void shareTextToDesktop(final String text, final String labelText) {
+        if (api == null) {
+            toast("Connect to desktop first.");
+            return;
+        }
+        final MoverApi client = api;
+        clipboardStatus = "Sharing to desktop…";
+        if (activeTab == Tab.CLIPBOARD) render();
+        browseExec.execute(() -> {
+            try {
+                client.shareClipboard(text, labelText);
+                JSONObject res = client.listClipboard();
+                JSONArray items = res.optJSONArray("items");
+                if (items == null) items = new JSONArray();
+                final JSONArray finalItems = items;
+                runOnUiThread(() -> {
+                    clipboardItems = finalItems;
+                    clipboardStatus = finalItems.length() + " shared item" + (finalItems.length() == 1 ? "" : "s");
+                    toast("Shared to desktop clipboard.");
+                    render();
+                });
+            } catch (Exception ex) {
+                runOnUiThread(() -> {
+                    clipboardStatus = "Error: " + describeError(ex);
+                    toast("Share failed: " + describeError(ex));
+                    render();
+                });
+            }
+        });
+    }
+
+    private void deleteSharedClipboardItem(final String id) {
+        if (api == null || id == null || id.isEmpty()) return;
+        final MoverApi client = api;
+        browseExec.execute(() -> {
+            try {
+                client.deleteClipboard(id);
+                JSONObject res = client.listClipboard();
+                JSONArray items = res.optJSONArray("items");
+                if (items == null) items = new JSONArray();
+                final JSONArray finalItems = items;
+                runOnUiThread(() -> {
+                    clipboardItems = finalItems;
+                    clipboardStatus = finalItems.length() + " shared item" + (finalItems.length() == 1 ? "" : "s");
+                    toast("Removed shared item.");
+                    render();
+                });
+            } catch (Exception ex) {
+                runOnUiThread(() -> {
+                    clipboardStatus = "Error: " + describeError(ex);
+                    toast("Remove failed: " + describeError(ex));
+                    render();
+                });
+            }
+        });
+    }
+
+    private void loadClipboardItems(final boolean showLoading) {
+        if (api == null) return;
+        final MoverApi client = api;
+        if (showLoading) {
+            clipboardLoading = true;
+            clipboardStatus = "Loading shared clipboard…";
+            if (activeTab == Tab.CLIPBOARD) render();
+        }
+        browseExec.execute(() -> {
+            try {
+                JSONObject res = client.listClipboard();
+                JSONArray items = res.optJSONArray("items");
+                if (items == null) items = new JSONArray();
+                final JSONArray finalItems = items;
+                runOnUiThread(() -> {
+                    clipboardLoading = false;
+                    clipboardItems = finalItems;
+                    clipboardStatus = finalItems.length() + " shared item" + (finalItems.length() == 1 ? "" : "s");
+                    render();
+                });
+            } catch (Exception ex) {
+                runOnUiThread(() -> {
+                    clipboardLoading = false;
+                    if (showLoading || activeTab == Tab.CLIPBOARD) {
+                        clipboardStatus = "Error: " + describeError(ex);
+                        render();
+                    }
+                });
+            }
+        });
     }
 
     private LinearLayout buildBackupPane() {

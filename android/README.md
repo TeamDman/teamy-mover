@@ -10,6 +10,10 @@ files from allowlisted desktop folders over **Tailscale Serve**.
   - **Phone pane:** Pick individual files (`ACTION_OPEN_DOCUMENT`) or remember a phone folder (`ACTION_OPEN_DOCUMENT_TREE`) to browse locally without broad storage permissions.
   - **Desktop pane:** Switch between the writable inbox and optional read-only `--read-dir` shares, browse folders, and pull files into `Downloads/TeamyMover/` via `MediaStore.Downloads`.
 - **Cryptographic integrity & non-clobbering inbox:** Uploads stream in 64 KiB chunks with SHA-256 verification (`X-Content-Sha256`) and atomic staging; duplicate filenames are suffixed (`name (2).ext`) rather than overwritten.
+- **Intentional Clipboard Sharing (`/v1/clipboard`):**
+  - Open the desktop clipboard window via `teamy-mover serve --ui ...` or standalone `teamy-mover clipboard`, browse your local Windows Clipboard History (top 20 items ranked by usage/recency), and explicitly click **Share** on an entry to publish it to your phone (or **Unshare** anytime).
+  - On Android, use the **Clipboard** tab to copy shared snippets, open shared `https://` / `teamy-broker-connect://` links, remove entries, or explicitly tap **Share Phone Clipboard to Desktop**.
+  - Nothing is ever synced automatically: only entries you explicitly share are exposed over the authenticated Tailscale Serve endpoint.
 - **Tailscale-only TLS + Android Keystore:** Accepts only `https://*.ts.net[:port]` origins (`usesCleartextTraffic="false"`), and optionally seals the 64-hex bearer token in Android Keystore (`AES/GCM/NoPadding`) bound to that exact HTTPS origin.
 
 ## Desktop setup
@@ -22,10 +26,16 @@ files from allowlisted desktop folders over **Tailscale Serve**.
    ($bytes | ForEach-Object { $_.ToString('x2') }) -join '' | Set-Content -NoNewline -Encoding ascii '<private-token-file>'
    ```
 
-2. Start the loopback-only desktop server:
+2. Start the loopback-only desktop server (add `--ui` to open the interactive desktop clipboard-sharing window alongside the live server):
 
    ```powershell
-   teamy-mover serve --inbox-dir '<inbox-dir>' --read-dir '<optional-read-dir>' --token-file '<private-token-file>' --port 7356
+   teamy-mover serve --inbox-dir '<inbox-dir>' --read-dir '<optional-read-dir>' --token-file '<private-token-file>' --port 7356 --ui
+   ```
+
+   Or launch standalone clipboard sharing directly:
+
+   ```powershell
+   teamy-mover clipboard --port 7356
    ```
 
 3. Expose **only** that port privately over your tailnet with Tailscale **Serve** (never public Funnel):

@@ -19,19 +19,27 @@ use teamy_mover::backup::BackupLedgerStore;
 use teamy_mover::backup::BackupTombstoneRecord;
 use teamy_mover::backup::FileHashBundle;
 use teamy_mover::backup::TombstoneScope;
+use teamy_mover::clipboard::MAX_SHARED_CLIPBOARD_TEXT_BYTES;
+use teamy_mover::clipboard::SharedClipboardEntry;
+use teamy_mover::clipboard::SharedClipboardStore;
 use teamy_mover::mobile_serve::MobileBackupCheckItem;
 use teamy_mover::mobile_serve::MobileBackupCheckRequest;
 use teamy_mover::mobile_serve::MobileBackupCheckResponse;
+use teamy_mover::mobile_serve::MobileClipboardListResponse;
 use teamy_mover::mobile_serve::MobileCreateTombstoneRequest;
+use teamy_mover::mobile_serve::MobileDeleteClipboardRequest;
+use teamy_mover::mobile_serve::MobileDeleteClipboardResponse;
 use teamy_mover::mobile_serve::MobileInfoResponse;
 use teamy_mover::mobile_serve::MobileListResponse;
 use teamy_mover::mobile_serve::MobileReviveRequest;
 use teamy_mover::mobile_serve::MobileServerConfig;
+use teamy_mover::mobile_serve::MobileShareClipboardRequest;
 use teamy_mover::mobile_serve::MobileShareRoot;
 use teamy_mover::mobile_serve::MobileTombstoneListResponse;
 use teamy_mover::mobile_serve::MobileUploadResponse;
 use teamy_mover::mobile_serve::MobileUploadTombstonedResponse;
 use teamy_mover::mobile_serve::serve_on_listener;
+use teamy_mover::mobile_serve::serve_on_listener_with_clipboard;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::net::TcpStream;
@@ -575,6 +583,247 @@ async fn mobile_serve_backup_idempotency_tag_lineage_tombstone_and_revive() -> e
     .await?;
     assert_eq!(status, StatusCode::CREATED);
     assert!(inbox_dir.join("IMG_2027_revived.jpg").exists());
+
+    cancel.request_cancel("test complete");
+    server_task.await??;
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "End-to-end HTTP clipboard sharing test verifies auth, live desktop/phone sync, dedup, limits, and deletion routes"
+)]
+#[tokio::test]
+async fn mobile_serve_clipboard_sharing_requires_auth_and_shares_live_store() -> eyre::Result<()> {
+    let tmp = TempDir::new()?;
+    let inbox_dir = tmp.path().join("inbox");
+    std::fs::create_dir_all(&inbox_dir)?;
+
+    let mut token_bytes = [0_u8; 64];
+    token_bytes.copy_from_slice(TEST_TOKEN.as_bytes());
+    let config = MobileServerConfig::new_for_test(
+        "Clipboard Desktop".to_owned(),
+        0,
+        64 * 1024,
+        token_bytes,
+        vec![MobileShareRoot::open(
+            "inbox".to_owned(),
+            Some("Inbox".to_owned()),
+            &inbox_dir,
+            true,
+        )?],
+    )?;
+
+    let shared_store = Arc::new(SharedClipboardStore::new());
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let addr = listener.local_addr()?;
+    let cancel = CancellationToken::new();
+    let server_cancel = cancel.clone();
+    let server_store = Arc::clone(&shared_store);
+    let server_task = tokio::spawn(async move {
+        server_cancel
+            .with_async_scope(|scope| async move {
+                serve_on_listener_with_clipboard(listener, Arc::new(config), server_store, &scope)
+                    .await
+            })
+            .await
+    });
+
+    // 1. Unauthorized clipboard endpoints rejected.
+    for (method, uri) in [
+        (Method::GET, "/v1/clipboard"),
+        (Method::POST, "/v1/clipboard"),
+        (Method::DELETE, "/v1/clipboard?id=clip-deadbeef"),
+        (Method::POST, "/v1/clipboard/delete"),
+    ] {
+        let (status, _) = send_request(addr, method, uri, None, None, Vec::new()).await?;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    // 2. /v1/info advertises clipboard_enabled and /v1/clipboard starts strictly empty.
+    let (status, bytes) = send_request(
+        addr,
+        Method::GET,
+        "/v1/info",
+        Some(TEST_TOKEN),
+        None,
+        Vec::new(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let info: MobileInfoResponse = facet_json::from_slice(&bytes)?;
+    assert!(info.clipboard_enabled);
+
+    let (status, bytes) = send_request(
+        addr,
+        Method::GET,
+        "/v1/clipboard",
+        Some(TEST_TOKEN),
+        None,
+        Vec::new(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let initial: MobileClipboardListResponse = facet_json::from_slice(&bytes)?;
+    assert_eq!(initial.version, 1);
+    assert_eq!(initial.items, Vec::new());
+
+    // 3. Desktop intentionally shares an entry into the shared store -> immediately visible over HTTP.
+    let desktop_entry = shared_store.share(
+        "https://docs.example.test/connect".to_owned(),
+        "desktop",
+        Some("Docs"),
+    )?;
+    let (status, bytes) = send_request(
+        addr,
+        Method::GET,
+        "/v1/clipboard",
+        Some(TEST_TOKEN),
+        None,
+        Vec::new(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let listed: MobileClipboardListResponse = facet_json::from_slice(&bytes)?;
+    assert_eq!(listed.items.len(), 1);
+    assert_eq!(listed.items[0], desktop_entry);
+
+    // 4. Phone shares a snippet via POST /v1/clipboard -> 201 Created and visible in desktop store.
+    let share_req = MobileShareClipboardRequest {
+        version: 1,
+        text: "phone-snippet-42".to_owned(),
+        source: Some("phone".to_owned()),
+        label: Some("From phone".to_owned()),
+    };
+    let (status, bytes) = send_request(
+        addr,
+        Method::POST,
+        "/v1/clipboard",
+        Some(TEST_TOKEN),
+        None,
+        facet_json::to_vec(&share_req)?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let phone_entry: SharedClipboardEntry = facet_json::from_slice(&bytes)?;
+    assert_eq!(phone_entry.source, "phone");
+    assert_eq!(phone_entry.text, "phone-snippet-42");
+    assert_eq!(phone_entry.label.as_deref(), Some("From phone"));
+    assert_eq!(shared_store.len(), 2);
+
+    // 5. Re-sharing identical text deduplicates idempotently.
+    let (status, bytes) = send_request(
+        addr,
+        Method::POST,
+        "/v1/clipboard",
+        Some(TEST_TOKEN),
+        None,
+        facet_json::to_vec(&share_req)?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let dedup_entry: SharedClipboardEntry = facet_json::from_slice(&bytes)?;
+    assert_eq!(dedup_entry.id, phone_entry.id);
+    assert_eq!(shared_store.len(), 2);
+
+    // 6. Reject empty text, invalid source, unsupported version, and > 256 KiB payload.
+    let bad_empty = MobileShareClipboardRequest {
+        version: 1,
+        text: "   \n ".to_owned(),
+        source: Some("phone".to_owned()),
+        label: None,
+    };
+    let (status, _) = send_request(
+        addr,
+        Method::POST,
+        "/v1/clipboard",
+        Some(TEST_TOKEN),
+        None,
+        facet_json::to_vec(&bad_empty)?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let bad_source = MobileShareClipboardRequest {
+        version: 1,
+        text: "ok".to_owned(),
+        source: Some("unknown".to_owned()),
+        label: None,
+    };
+    let (status, _) = send_request(
+        addr,
+        Method::POST,
+        "/v1/clipboard",
+        Some(TEST_TOKEN),
+        None,
+        facet_json::to_vec(&bad_source)?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let too_big = MobileShareClipboardRequest {
+        version: 1,
+        text: "a".repeat(MAX_SHARED_CLIPBOARD_TEXT_BYTES + 1),
+        source: Some("phone".to_owned()),
+        label: None,
+    };
+    let (status, _) = send_request(
+        addr,
+        Method::POST,
+        "/v1/clipboard",
+        Some(TEST_TOKEN),
+        None,
+        facet_json::to_vec(&too_big)?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+
+    // 7. DELETE /v1/clipboard?id=... removes desktop entry idempotently.
+    let (status, bytes) = send_request(
+        addr,
+        Method::DELETE,
+        &format!("/v1/clipboard?id={}", desktop_entry.id),
+        Some(TEST_TOKEN),
+        None,
+        Vec::new(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let del_resp: MobileDeleteClipboardResponse = facet_json::from_slice(&bytes)?;
+    assert!(del_resp.removed);
+    assert_eq!(shared_store.len(), 1);
+
+    let (status, bytes) = send_request(
+        addr,
+        Method::DELETE,
+        &format!("/v1/clipboard?id={}", desktop_entry.id),
+        Some(TEST_TOKEN),
+        None,
+        Vec::new(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let del_again: MobileDeleteClipboardResponse = facet_json::from_slice(&bytes)?;
+    assert!(!del_again.removed);
+
+    // 8. POST /v1/clipboard/delete fallback removes phone entry.
+    let del_post = MobileDeleteClipboardRequest {
+        version: 1,
+        id: phone_entry.id.clone(),
+    };
+    let (status, bytes) = send_request(
+        addr,
+        Method::POST,
+        "/v1/clipboard/delete",
+        Some(TEST_TOKEN),
+        None,
+        facet_json::to_vec(&del_post)?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let del_post_resp: MobileDeleteClipboardResponse = facet_json::from_slice(&bytes)?;
+    assert!(del_post_resp.removed);
+    assert!(shared_store.is_empty());
 
     cancel.request_cancel("test complete");
     server_task.await??;
