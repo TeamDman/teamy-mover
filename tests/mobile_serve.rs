@@ -13,6 +13,8 @@ use sha2::Sha256;
 use std::net::Ipv4Addr;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
+use std::time::UNIX_EPOCH;
 use teamy_cancellation::CancellationToken;
 use teamy_mover::backup::BackupIndexDirReport;
 use teamy_mover::backup::BackupLedgerStore;
@@ -1056,6 +1058,129 @@ async fn mobile_serve_hot_reloads_config_without_restarting_listener() -> eyre::
     let info_still_good: MobileInfoResponse = facet_json::from_slice(&bytes)?;
     assert_eq!(info_still_good.title, "Reloaded Desktop");
     assert_eq!(info_still_good.roots.len(), 2);
+
+    cancel.request_cancel("test complete");
+    server_task.await??;
+    Ok(())
+}
+
+fn write_file_with_modified_ms(
+    path: &std::path::Path,
+    bytes: &[u8],
+    unix_ms: u64,
+) -> eyre::Result<()> {
+    std::fs::write(path, bytes)?;
+    std::fs::File::options()
+        .write(true)
+        .open(path)?
+        .set_modified(UNIX_EPOCH + Duration::from_millis(unix_ms))?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn mobile_serve_list_includes_timestamps_and_sorts_newest_first() -> eyre::Result<()> {
+    let tmp = TempDir::new()?;
+    let inbox_dir = tmp.path().join("inbox");
+    let share_dir = tmp.path().join("builds");
+    std::fs::create_dir_all(&inbox_dir)?;
+    std::fs::create_dir_all(share_dir.join("archive"))?;
+
+    let older_ms: u64 = 1_760_000_000_250;
+    let newer_ms: u64 = 1_760_000_600_750;
+    write_file_with_modified_ms(
+        &share_dir.join("teamy-mover-android-0.3.1.apk"),
+        b"old-apk-bytes",
+        older_ms,
+    )?;
+    write_file_with_modified_ms(
+        &share_dir.join("teamy-mover-android-0.3.2-signed.apk"),
+        b"new-apk-bytes-longer",
+        newer_ms,
+    )?;
+    write_file_with_modified_ms(&share_dir.join("alpha-release.apk"), b"alpha", newer_ms)?;
+
+    let mut token_bytes = [0_u8; 64];
+    token_bytes.copy_from_slice(TEST_TOKEN.as_bytes());
+    let config = MobileServerConfig::new_for_test(
+        "Timestamp Desktop".to_owned(),
+        0,
+        64 * 1024,
+        token_bytes,
+        vec![
+            MobileShareRoot::open(
+                "inbox".to_owned(),
+                Some("Inbox".to_owned()),
+                &inbox_dir,
+                true,
+            )?,
+            MobileShareRoot::open(
+                "share-1".to_owned(),
+                Some("Builds".to_owned()),
+                &share_dir,
+                false,
+            )?,
+        ],
+    )?;
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let addr = listener.local_addr()?;
+    let cancel = CancellationToken::new();
+    let server_cancel = cancel.clone();
+    let server_task = tokio::spawn(async move {
+        server_cancel
+            .with_async_scope(|scope| async move {
+                serve_on_listener(listener, Arc::new(config), &scope).await
+            })
+            .await
+    });
+
+    let (status, bytes) = send_request(
+        addr,
+        Method::GET,
+        "/v1/list?root=share-1",
+        Some(TEST_TOKEN),
+        None,
+        Vec::new(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+
+    let raw_json = std::str::from_utf8(&bytes)?;
+    assert!(raw_json.contains("\"modified_unix_ms\""));
+    assert!(raw_json.contains("\"modified_unix\""));
+
+    let listing: MobileListResponse = facet_json::from_slice(&bytes)?;
+    let names: Vec<&str> = listing.entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec![
+            "archive",
+            "alpha-release.apk",
+            "teamy-mover-android-0.3.2-signed.apk",
+            "teamy-mover-android-0.3.1.apk",
+        ]
+    );
+
+    assert!(listing.entries[0].is_dir);
+    assert!(listing.entries[0].modified_unix_ms.is_some_and(|ms| ms > 0));
+
+    let expected_newer_ms = i64::try_from(newer_ms)?;
+    let expected_older_ms = i64::try_from(older_ms)?;
+    assert_eq!(listing.entries[1].modified_unix_ms, Some(expected_newer_ms));
+    assert_eq!(listing.entries[1].modified_unix, expected_newer_ms / 1000);
+    assert_eq!(listing.entries[2].modified_unix_ms, Some(expected_newer_ms));
+    assert_eq!(listing.entries[2].modified_unix, expected_newer_ms / 1000);
+    assert_eq!(listing.entries[3].modified_unix_ms, Some(expected_older_ms));
+    assert_eq!(listing.entries[3].modified_unix, expected_older_ms / 1000);
+
+    #[cfg(windows)]
+    for entry in &listing.entries {
+        assert!(
+            entry.created_unix_ms.is_some_and(|ms| ms > 0),
+            "expected Windows created_unix_ms on {}",
+            entry.name
+        );
+    }
 
     cancel.request_cancel("test complete");
     server_task.await??;

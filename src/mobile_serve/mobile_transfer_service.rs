@@ -46,6 +46,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
+use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 use tokio::sync::mpsc;
 use tokio::task::spawn_blocking;
@@ -530,8 +531,7 @@ impl MobileTransferService {
             let modified_ms = fs::metadata(&final_path)
                 .ok()
                 .and_then(|meta| meta.modified().ok())
-                .and_then(|ts| ts.duration_since(UNIX_EPOCH).ok())
-                .and_then(|dur| i64::try_from(dur.as_millis()).ok());
+                .and_then(system_time_to_unix_ms);
             if let Ok(mut guard) = ledger_for_record.lock()
                 && let Err(err) = guard.record_present(
                     &record_bundle.file_sha256,
@@ -1079,34 +1079,35 @@ fn list_directory(
         if !is_dir && !entry_meta.is_file() {
             continue;
         }
-        let modified_unix = entry_meta
-            .modified()
-            .ok()
-            .and_then(|ts| ts.duration_since(UNIX_EPOCH).ok())
-            .and_then(|dur| i64::try_from(dur.as_secs()).ok())
-            .unwrap_or(0);
+        let modified_unix_ms = entry_meta.modified().ok().and_then(system_time_to_unix_ms);
+        let modified_unix = modified_unix_ms.map_or(0, |ms| ms / 1000);
+        let created_unix_ms = entry_meta.created().ok().and_then(system_time_to_unix_ms);
         entries.push(MobileDirEntry {
             name,
             is_dir,
             size: if is_dir { 0 } else { entry_meta.len() },
             modified_unix,
+            modified_unix_ms,
+            created_unix_ms,
         });
         if entries.len() >= MAX_LIST_ENTRIES {
             break;
         }
     }
 
-    entries.sort_by(|lhs, rhs| {
-        rhs.is_dir
-            .cmp(&lhs.is_dir)
-            .then_with(|| lhs.name.to_lowercase().cmp(&rhs.name.to_lowercase()))
-    });
+    entries.sort_by(MobileDirEntry::cmp_newest_first);
 
     Ok(MobileListResponse {
         root: root.id().to_owned(),
         path: normalized,
         entries,
     })
+}
+
+fn system_time_to_unix_ms(ts: SystemTime) -> Option<i64> {
+    ts.duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|dur| i64::try_from(dur.as_millis()).ok())
 }
 
 fn open_file_for_download(

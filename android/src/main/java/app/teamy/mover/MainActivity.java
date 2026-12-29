@@ -1,5 +1,6 @@
 package app.teamy.mover;
 
+import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.PendingIntent;
@@ -14,23 +15,32 @@ import android.content.res.ColorStateList;
 import android.content.res.Configuration;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.DocumentsContract;
 import android.provider.MediaStore;
 import android.provider.Settings;
 import android.text.Editable;
 import android.text.InputType;
+import android.text.SpannableStringBuilder;
+import android.text.Spanned;
 import android.text.TextUtils;
 import android.text.TextWatcher;
+import android.text.style.ForegroundColorSpan;
 import android.view.Gravity;
 import android.view.View;
 import android.view.WindowInsets;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
@@ -110,6 +120,8 @@ public final class MainActivity extends Activity {
 
     private final ExecutorService browseExec = Executors.newSingleThreadExecutor();
     private final ExecutorService transferExec = Executors.newSingleThreadExecutor();
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final AutoConnectState autoConnectState = new AutoConnectState();
     private final List<LocalDocuments.LocalItem> pendingUploads = new ArrayList<>();
     private final List<RecentDownload> recentDownloads = new ArrayList<>();
     private final List<String> transferLog = new ArrayList<>();
@@ -125,6 +137,14 @@ public final class MainActivity extends Activity {
     private JSONObject serverInfo;
     private String address = "";
     private Tab activeTab = Tab.CONNECT;
+
+    // Auto-connect startup screen state
+    private MoverApi pendingAutoConnectClient;
+    private Runnable pendingRetryRunnable;
+    private WavingDotGridView wavingDotGridView;
+    private TextView connectingStatusView;
+    private TextView connectingDetailView;
+    private boolean activityResumed;
 
     // Photo backup state
     private String backupSourceMode = "camera-roll";
@@ -142,7 +162,8 @@ public final class MainActivity extends Activity {
     // Remote desktop browser state
     private String remoteRootId = "inbox";
     private String remotePath = "";
-    private JSONArray remoteEntries = new JSONArray();
+    private List<RemoteEntry> remoteEntries = new ArrayList<>();
+    private RemoteEntry.SortMode remoteSortMode = RemoteEntry.SortMode.NEWEST;
     private String remoteStatus = "";
     private boolean remoteLoading;
 
@@ -169,6 +190,8 @@ public final class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        getWindow().setStatusBarColor(BG);
+        getWindow().setNavigationBarColor(BG);
         connections = new ConnectionStore(this);
         hashCache = new BackupHashCache(this);
         address = connections.address();
@@ -187,6 +210,34 @@ public final class MainActivity extends Activity {
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        activityResumed = true;
+        if (autoConnectState.isActive() && api == null) {
+            if (wavingDotGridView != null) {
+                wavingDotGridView.startAnimation();
+            }
+            if (autoConnectState.phase() == AutoConnectState.Phase.WAITING_RETRY
+                    && pendingAutoConnectClient != null) {
+                clearPendingRetry();
+                final int gen = autoConnectState.generation();
+                if (autoConnectState.beginNextAttempt(gen)) {
+                    updateConnectingScreenViews();
+                    runAutoConnectAttempt(gen, pendingAutoConnectClient);
+                }
+            }
+        }
+    }
+
+    @Override
+    protected void onPause() {
+        activityResumed = false;
+        stopConnectingAnimation();
+        clearPendingRetry();
+        super.onPause();
+    }
+
+    @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
@@ -196,20 +247,29 @@ public final class MainActivity extends Activity {
         if (ingestShareIntent(intent)) {
             if (api != null) {
                 activeTab = Tab.PHONE;
+                render();
+            } else if (autoConnectState.isActive()) {
+                updateConnectingScreenViews();
+            } else {
+                render();
             }
-            render();
         }
     }
 
     @Override
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
-        render();
+        if (autoConnectState.isActive() && api == null) {
+            renderConnectingScreen();
+        } else {
+            render();
+        }
     }
 
     @Override
     protected void onDestroy() {
         generation++;
+        cancelAutoConnect();
         transferCancel.set(true);
         browseExec.shutdownNow();
         transferExec.shutdownNow();
@@ -222,6 +282,11 @@ public final class MainActivity extends Activity {
     @Override
     @SuppressWarnings("deprecation")
     public void onBackPressed() {
+        if (activeTab == Tab.CONNECT && api != null) {
+            activeTab = Tab.DESKTOP;
+            render();
+            return;
+        }
         if (activeTab == Tab.DESKTOP && !remotePath.isEmpty()) {
             navigateRemoteUp();
             return;
@@ -461,37 +526,230 @@ public final class MainActivity extends Activity {
     }
 
     private void autoConnect(String origin, String token) {
-        activeTab = Tab.CONNECT;
-        render();
         final MoverApi candidate;
         try {
             candidate = new MoverApi(origin, token);
         } catch (IllegalArgumentException ex) {
-            render();
+            cancelAutoConnect();
+            activeTab = Tab.CONNECT;
+            renderWithConnectMessage(ex.getMessage());
             return;
         }
-        final int gen = ++generation;
+        clearPendingRetry();
+        pendingAutoConnectClient = candidate;
+        final int gen = autoConnectState.begin();
+        renderConnectingScreen();
+        runAutoConnectAttempt(gen, candidate);
+    }
+
+    private void runAutoConnectAttempt(final int gen, final MoverApi candidate) {
         browseExec.execute(() -> {
             try {
-                JSONObject info = candidate.info();
+                JSONObject info = candidate.info(5000, 8000);
                 runOnUiThread(() -> {
-                    if (gen != generation) return;
+                    if (!autoConnectState.onConnected(gen)) return;
+                    clearPendingRetry();
+                    pendingAutoConnectClient = null;
+                    stopConnectingAnimation();
+                    wavingDotGridView = null;
+                    connectingStatusView = null;
+                    connectingDetailView = null;
                     api = candidate;
                     serverInfo = info;
                     selectDefaultRemoteRoot();
                     activeTab = pendingUploads.isEmpty() ? Tab.DESKTOP : Tab.PHONE;
                     render();
+                    animateTransitionIntoLiveUi();
                     loadRemoteFolder();
                     loadClipboardItems(false);
                 });
             } catch (Exception ex) {
                 runOnUiThread(() -> {
-                    if (gen != generation) return;
-                    activeTab = Tab.CONNECT;
-                    renderWithConnectMessage(describeError(ex));
+                    AutoConnectState.RetryDecision decision = autoConnectState.onAttemptFailed(gen, ex);
+                    if (decision.ignored) return;
+                    if (decision.authRejected) {
+                        clearPendingRetry();
+                        pendingAutoConnectClient = null;
+                        stopConnectingAnimation();
+                        wavingDotGridView = null;
+                        connectingStatusView = null;
+                        connectingDetailView = null;
+                        activeTab = Tab.CONNECT;
+                        renderWithConnectMessage(decision.message);
+                        return;
+                    }
+                    updateConnectingScreenViews();
+                    if (activityResumed) {
+                        scheduleAutoConnectRetry(gen, candidate, decision.delayMs);
+                    }
                 });
             }
         });
+    }
+
+    private void scheduleAutoConnectRetry(final int gen, final MoverApi candidate, long delayMs) {
+        clearPendingRetry();
+        pendingRetryRunnable = () -> {
+            pendingRetryRunnable = null;
+            if (!activityResumed) return;
+            if (!autoConnectState.beginNextAttempt(gen)) return;
+            updateConnectingScreenViews();
+            runAutoConnectAttempt(gen, candidate);
+        };
+        mainHandler.postDelayed(pendingRetryRunnable, delayMs);
+    }
+
+    private void clearPendingRetry() {
+        if (pendingRetryRunnable != null) {
+            mainHandler.removeCallbacks(pendingRetryRunnable);
+            pendingRetryRunnable = null;
+        }
+    }
+
+    private void cancelAutoConnect() {
+        clearPendingRetry();
+        autoConnectState.cancel();
+        pendingAutoConnectClient = null;
+        stopConnectingAnimation();
+        wavingDotGridView = null;
+        connectingStatusView = null;
+        connectingDetailView = null;
+    }
+
+    private void stopConnectingAnimation() {
+        if (wavingDotGridView != null) {
+            wavingDotGridView.stopAnimation();
+        }
+    }
+
+    private void animateTransitionIntoLiveUi() {
+        if (rootView == null) return;
+        if (Build.VERSION.SDK_INT >= 26 && !ValueAnimator.areAnimatorsEnabled()) {
+            return;
+        }
+        rootView.setAlpha(0f);
+        rootView.animate().alpha(1f).setDuration(180L).start();
+    }
+
+    private void renderConnectingScreen() {
+        stopConnectingAnimation();
+
+        FrameLayout frame = new FrameLayout(this);
+        frame.setBackgroundColor(BG);
+
+        WavingDotGridView grid = new WavingDotGridView(this);
+        wavingDotGridView = grid;
+        frame.addView(grid, new FrameLayout.LayoutParams(-1, -1));
+
+        LinearLayout overlay = column();
+        overlay.setGravity(Gravity.CENTER_HORIZONTAL);
+        overlay.setOnApplyWindowInsetsListener((view, insets) -> {
+            if (Build.VERSION.SDK_INT >= 30) {
+                android.graphics.Insets sys = insets.getInsets(
+                        WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                view.setPadding(sys.left, sys.top, sys.right, sys.bottom);
+            }
+            return insets;
+        });
+        if (Build.VERSION.SDK_INT < 30) overlay.setFitsSystemWindows(true);
+
+        overlay.addView(new View(this), new LinearLayout.LayoutParams(-1, 0, 1.0f));
+
+        LinearLayout center = column();
+        center.setGravity(Gravity.CENTER_HORIZONTAL);
+        center.setPadding(dp(28), 0, dp(28), 0);
+
+        ImageView iconView = new ImageView(this);
+        int iconRes = getResources().getIdentifier("ic_launcher", "mipmap", getPackageName());
+        if (iconRes != 0) {
+            iconView.setImageResource(iconRes);
+        } else {
+            Drawable appIcon = getApplicationInfo().loadIcon(getPackageManager());
+            if (appIcon != null) iconView.setImageDrawable(appIcon);
+        }
+        iconView.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        iconView.setContentDescription("Teamy Mover");
+        LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dp(88), dp(88));
+        iconLp.bottomMargin = dp(16);
+        center.addView(iconView, iconLp);
+
+        TextView titleView = label("Teamy Mover", 19, FG);
+        titleView.setTypeface(null, Typeface.BOLD);
+        titleView.setGravity(Gravity.CENTER_HORIZONTAL);
+        titleView.setPadding(0, 0, 0, 0);
+        LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(-2, -2);
+        titleLp.bottomMargin = dp(20);
+        center.addView(titleView, titleLp);
+
+        LinearLayout statusRow = row();
+        statusRow.setGravity(Gravity.CENTER);
+        ProgressBar spinner = new ProgressBar(this, null, android.R.attr.progressBarStyleSmall);
+        spinner.setIndeterminate(true);
+        spinner.setIndeterminateTintList(ColorStateList.valueOf(TEAL));
+        LinearLayout.LayoutParams spinLp = new LinearLayout.LayoutParams(dp(20), dp(20));
+        spinLp.rightMargin = dp(10);
+        statusRow.addView(spinner, spinLp);
+
+        connectingStatusView = label("", 14, TEAL);
+        connectingStatusView.setPadding(0, 0, 0, 0);
+        statusRow.addView(connectingStatusView);
+        center.addView(statusRow);
+
+        connectingDetailView = label("", 12, MUTED);
+        connectingDetailView.setGravity(Gravity.CENTER_HORIZONTAL);
+        connectingDetailView.setPadding(0, dp(10), 0, 0);
+        center.addView(connectingDetailView);
+
+        overlay.addView(center, new LinearLayout.LayoutParams(-1, -2));
+        overlay.addView(new View(this), new LinearLayout.LayoutParams(-1, 0, 1.15f));
+
+        Button changeServerBtn = quietPillButton("Change server", () -> {
+            cancelAutoConnect();
+            activeTab = Tab.CONNECT;
+            render();
+        });
+        LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(-2, dp(44));
+        btnLp.bottomMargin = dp(20);
+        overlay.addView(changeServerBtn, btnLp);
+
+        frame.addView(overlay, new FrameLayout.LayoutParams(-1, -1));
+        rootView = null;
+        transferBarContainer = null;
+        updateConnectingScreenViews();
+        setContentView(frame);
+        grid.startAnimation();
+    }
+
+    private void updateConnectingScreenViews() {
+        if (connectingStatusView != null) {
+            connectingStatusView.setText(autoConnectState.headline());
+        }
+        if (connectingDetailView != null) {
+            String detail = autoConnectState.quietDetail(pendingUploads.size());
+            connectingDetailView.setText(detail);
+            connectingDetailView.setVisibility(detail.isEmpty() ? View.GONE : View.VISIBLE);
+        }
+    }
+
+    private Button quietPillButton(String text, Runnable click) {
+        Button b = new Button(this, null, android.R.attr.borderlessButtonStyle);
+        b.setText(text);
+        b.setAllCaps(false);
+        b.setTextSize(13);
+        b.setTextColor(MUTED);
+        b.setPadding(dp(22), 0, dp(22), 0);
+        b.setMinHeight(dp(44));
+        b.setMinimumHeight(dp(44));
+        GradientDrawable pill = new GradientDrawable();
+        pill.setColor(0xcc151d28);
+        pill.setStroke(dp(1), DIVIDER);
+        pill.setCornerRadius(dp(22));
+        GradientDrawable mask = new GradientDrawable();
+        mask.setColor(0xffffffff);
+        mask.setCornerRadius(dp(22));
+        b.setBackground(new RippleDrawable(ColorStateList.valueOf(0x3370e7cf), pill, mask));
+        b.setOnClickListener(v -> click.run());
+        return b;
     }
 
     private void selectDefaultRemoteRoot() {
@@ -518,6 +776,11 @@ public final class MainActivity extends Activity {
     }
 
     private void renderWithConnectMessage(String connectError) {
+        stopConnectingAnimation();
+        wavingDotGridView = null;
+        connectingStatusView = null;
+        connectingDetailView = null;
+
         rootView = new LinearLayout(this);
         rootView.setOrientation(LinearLayout.VERTICAL);
         rootView.setBackgroundColor(BG);
@@ -676,7 +939,7 @@ public final class MainActivity extends Activity {
                 activeTab == Tab.DESKTOP || isSplitView(), api != null, () -> {
             activeTab = Tab.DESKTOP;
             render();
-            if (remoteEntries.length() == 0 && !remoteLoading) loadRemoteFolder();
+            if (remoteEntries.isEmpty() && !remoteLoading) loadRemoteFolder();
         }), new LinearLayout.LayoutParams(0, dp(48), 1));
 
         String clipTitle = clipboardItems.length() > 0
@@ -792,6 +1055,7 @@ public final class MainActivity extends Activity {
                 status.setText(ex.getMessage());
                 return;
             }
+            cancelAutoConnect();
             address = origin;
             connections.saveAddress(origin);
             connectBtn.setEnabled(false);
@@ -815,6 +1079,7 @@ public final class MainActivity extends Activity {
                         activeTab = pendingUploads.isEmpty() ? Tab.DESKTOP : Tab.PHONE;
                         render();
                         loadRemoteFolder();
+                        loadClipboardItems(false);
                     });
                 } catch (Exception ex) {
                     runOnUiThread(() -> {
@@ -847,10 +1112,12 @@ public final class MainActivity extends Activity {
 
         if (!connections.address().isEmpty()) {
             form.addView(actionButton("Forget saved connection", PANEL, RED, () -> {
+                cancelAutoConnect();
                 connections.forgetConnection();
                 address = "";
                 api = null;
                 serverInfo = null;
+                remoteEntries = new ArrayList<>();
                 clipboardItems = new JSONArray();
                 clipboardStatus = "";
                 renderWithConnectMessage("Saved connection removed.");
@@ -949,13 +1216,18 @@ public final class MainActivity extends Activity {
             if (!localStatus.isEmpty()) {
                 body.addView(label(localStatus, 12, MUTED));
             }
+            long nowMs = System.currentTimeMillis();
             for (final LocalDocuments.LocalItem item : localEntries) {
                 LinearLayout row = entryRow();
                 String icon = item.isDir ? "📁 " : (LocalDocuments.isApkFilename(item.name) ? "📦 " : "📄 ");
-                String meta = item.isDir ? "Folder" : MoverApi.formatBytes(item.size) + " · Tap to open or push";
-                TextView tv = label(icon + item.name + "\n" + meta, 13, FG);
-                tv.setPadding(0, 0, 0, 0);
-                row.addView(tv, new LinearLayout.LayoutParams(0, -2, 1));
+                LinearLayout textCol = buildFileEntryTextColumn(
+                        icon + item.name,
+                        item.isDir || LocalDocuments.isApkFilename(item.name),
+                        item.isDir,
+                        item.size,
+                        item.lastModifiedMs,
+                        nowMs);
+                row.addView(textCol, new LinearLayout.LayoutParams(0, -2, 1));
                 if (!item.isDir) {
                     row.addView(compactButton(LocalDocuments.isApkFilename(item.name) ? "Install" : "Open",
                             () -> openLocalFile(item.uri, item.name, null)));
@@ -999,6 +1271,17 @@ public final class MainActivity extends Activity {
         TextView title = label("Desktop · Browse & Pull", 15, TEAL);
         title.setTypeface(null, Typeface.BOLD);
         header.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
+        Button sortBtn = compactButton(
+                remoteSortMode == RemoteEntry.SortMode.NEWEST ? "Newest" : "A–Z",
+                () -> {
+                    remoteSortMode = (remoteSortMode == RemoteEntry.SortMode.NEWEST)
+                            ? RemoteEntry.SortMode.NAME
+                            : RemoteEntry.SortMode.NEWEST;
+                    remoteEntries = RemoteEntry.sorted(remoteEntries, remoteSortMode);
+                    render();
+                });
+        sortBtn.setTextColor(MUTED);
+        header.addView(sortBtn);
         if (!remotePath.isEmpty()) {
             header.addView(compactButton("↑ Up", this::navigateRemoteUp));
         }
@@ -1051,34 +1334,70 @@ public final class MainActivity extends Activity {
             listBox.addView(buildRecentDownloadsCard(), marginBottom(dp(8)));
         }
 
-        if (!remoteLoading && remoteEntries.length() == 0) {
+        if (!remoteLoading && remoteEntries.isEmpty()) {
             listBox.addView(label("Folder is empty.", 13, MUTED));
         }
 
-        for (int i = 0; i < remoteEntries.length(); i++) {
-            JSONObject entry = remoteEntries.optJSONObject(i);
-            if (entry == null) continue;
-            final String name = entry.optString("name");
-            final boolean isDir = entry.optBoolean("is_dir");
-            final long size = entry.optLong("size", 0L);
-
+        long nowMs = System.currentTimeMillis();
+        for (final RemoteEntry entry : remoteEntries) {
             LinearLayout row = entryRow();
-            String icon = isDir ? "📁 " : "⬇ ";
-            String meta = isDir ? "Folder" : MoverApi.formatBytes(size) + " · Tap to pull to Phone";
-            TextView tv = label(icon + name + "\n" + meta, 13, FG);
-            tv.setPadding(0, 0, 0, 0);
-            row.addView(tv, new LinearLayout.LayoutParams(0, -2, 1));
+            String icon = entry.isDir
+                    ? "📁 "
+                    : (LocalDocuments.isApkFilename(entry.name) ? "📦 " : "⬇ ");
+            LinearLayout textCol = buildFileEntryTextColumn(
+                    icon + entry.name,
+                    entry.isDir || LocalDocuments.isApkFilename(entry.name),
+                    entry.isDir,
+                    entry.size,
+                    entry.modifiedUnixMs,
+                    nowMs);
+            row.addView(textCol, new LinearLayout.LayoutParams(0, -2, 1));
             row.setOnClickListener(v -> {
-                if (isDir) {
-                    remotePath = remotePath.isEmpty() ? name : remotePath + "/" + name;
+                if (entry.isDir) {
+                    remotePath = remotePath.isEmpty() ? entry.name : remotePath + "/" + entry.name;
                     loadRemoteFolder();
                 } else {
-                    confirmAndPullRemoteFile(name, size);
+                    confirmAndPullRemoteFile(entry);
                 }
             });
             listBox.addView(row, marginBottom(dp(5)));
         }
         return pane;
+    }
+
+    private LinearLayout buildFileEntryTextColumn(
+            String displayName,
+            boolean emphasizeName,
+            boolean isDir,
+            long sizeBytes,
+            long modifiedMs,
+            long nowMs) {
+        LinearLayout col = column();
+        TextView nameView = label(displayName, 14, FG);
+        if (emphasizeName) {
+            nameView.setTypeface(null, Typeface.BOLD);
+        }
+        nameView.setPadding(0, 0, 0, dp(2));
+        col.addView(nameView);
+
+        String ts = FileTimestampFormatter.formatActivityTimestamp(modifiedMs, nowMs);
+        String prefix = isDir ? "Folder" : MoverApi.formatBytes(sizeBytes);
+        SpannableStringBuilder meta = new SpannableStringBuilder(prefix);
+        if (!ts.isEmpty()) {
+            meta.append(" · ");
+            int tsStart = meta.length();
+            meta.append(ts);
+            if (FileTimestampFormatter.isFresh(modifiedMs, nowMs)) {
+                meta.setSpan(new ForegroundColorSpan(TEAL), tsStart, meta.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            }
+        }
+        TextView metaView = label("", 12, MUTED);
+        metaView.setText(meta);
+        metaView.setSingleLine(true);
+        metaView.setEllipsize(TextUtils.TruncateAt.END);
+        metaView.setPadding(0, 0, 0, 0);
+        col.addView(metaView);
+        return col;
     }
 
     private LinearLayout buildClipboardPane() {
@@ -1871,14 +2190,12 @@ public final class MainActivity extends Activity {
         browseExec.execute(() -> {
             try {
                 JSONObject res = client.list(rootId, path);
-                JSONArray entries = res.optJSONArray("entries");
-                if (entries == null) entries = new JSONArray();
-                final JSONArray finalEntries = entries;
+                final List<RemoteEntry> parsed = RemoteEntry.listFromJson(res.optJSONArray("entries"));
                 runOnUiThread(() -> {
                     if (gen != generation) return;
                     remoteLoading = false;
-                    remoteEntries = finalEntries;
-                    remoteStatus = finalEntries.length() + " item" + (finalEntries.length() == 1 ? "" : "s");
+                    remoteEntries = RemoteEntry.sorted(parsed, remoteSortMode);
+                    remoteStatus = remoteEntries.size() + " item" + (remoteEntries.size() == 1 ? "" : "s");
                     render();
                 });
             } catch (Exception ex) {
@@ -2008,20 +2325,22 @@ public final class MainActivity extends Activity {
         });
     }
 
-    private void confirmAndPullRemoteFile(final String name, final long size) {
+    private void confirmAndPullRemoteFile(final RemoteEntry entry) {
         if (transferBusy) {
             toast("Wait for the current transfer to finish.");
             return;
         }
-        boolean isApk = LocalDocuments.isApkFilename(name);
+        boolean isApk = LocalDocuments.isApkFilename(entry.name);
         String openLabel = isApk ? "← Download & Install" : "← Download & Open";
+        String meta = FileTimestampFormatter.formatFileMeta(
+                false, entry.size, entry.modifiedUnixMs, System.currentTimeMillis());
         new AlertDialog.Builder(this)
                 .setTitle("Download to Phone?")
-                .setMessage(name + " (" + MoverApi.formatBytes(size) + ")\n\n"
+                .setMessage(entry.name + "\n" + meta + "\n\n"
                         + "Saves into Downloads/TeamyMover/ on this phone.")
                 .setNegativeButton("Cancel", null)
-                .setNeutralButton("← Download only", (d, w) -> pullRemoteFile(name, size, false))
-                .setPositiveButton(openLabel, (d, w) -> pullRemoteFile(name, size, true))
+                .setNeutralButton("← Download only", (d, w) -> pullRemoteFile(entry.name, entry.size, false))
+                .setPositiveButton(openLabel, (d, w) -> pullRemoteFile(entry.name, entry.size, true))
                 .show();
     }
 

@@ -32,13 +32,19 @@ final class LocalDocuments {
         final String name;
         final boolean isDir;
         final long size;
+        final long lastModifiedMs;
 
         LocalItem(Uri uri, String documentId, String name, boolean isDir, long size) {
+            this(uri, documentId, name, isDir, size, 0L);
+        }
+
+        LocalItem(Uri uri, String documentId, String name, boolean isDir, long size, long lastModifiedMs) {
             this.uri = uri;
             this.documentId = documentId;
             this.name = name;
             this.isDir = isDir;
             this.size = size;
+            this.lastModifiedMs = Math.max(0L, lastModifiedMs);
         }
     }
 
@@ -192,7 +198,8 @@ final class LocalDocuments {
                 DocumentsContract.Document.COLUMN_DOCUMENT_ID,
                 DocumentsContract.Document.COLUMN_DISPLAY_NAME,
                 DocumentsContract.Document.COLUMN_MIME_TYPE,
-                DocumentsContract.Document.COLUMN_SIZE
+                DocumentsContract.Document.COLUMN_SIZE,
+                DocumentsContract.Document.COLUMN_LAST_MODIFIED
         };
         try (Cursor cursor = resolver.query(childrenUri, projection, null, null, null)) {
             if (cursor != null) {
@@ -201,10 +208,11 @@ final class LocalDocuments {
                     String name = cursor.getString(1);
                     String mime = cursor.getString(2);
                     long size = cursor.isNull(3) ? -1L : cursor.getLong(3);
+                    long modifiedMs = cursor.isNull(4) ? 0L : cursor.getLong(4);
                     if (docId == null || name == null || name.isEmpty()) continue;
                     boolean isDir = DocumentsContract.Document.MIME_TYPE_DIR.equals(mime);
                     Uri docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId);
-                    items.add(new LocalItem(docUri, docId, name, isDir, isDir ? 0L : size));
+                    items.add(new LocalItem(docUri, docId, name, isDir, isDir ? 0L : size, modifiedMs));
                 }
             }
         }
@@ -212,6 +220,8 @@ final class LocalDocuments {
             @Override
             public int compare(LocalItem a, LocalItem b) {
                 if (a.isDir != b.isDir) return a.isDir ? -1 : 1;
+                int byTime = Long.compare(b.lastModifiedMs, a.lastModifiedMs);
+                if (byTime != 0) return byTime;
                 return a.name.toLowerCase(Locale.ROOT).compareTo(b.name.toLowerCase(Locale.ROOT));
             }
         });

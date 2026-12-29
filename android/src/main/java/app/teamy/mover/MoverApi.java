@@ -33,6 +33,23 @@ final class MoverApi {
         }
     }
 
+    /** Thrown when desktop explicitly rejects the bearer token (HTTP 401/403). */
+    static final class AuthRejectedException extends IOException {
+        AuthRejectedException(String message) {
+            super(message);
+        }
+    }
+
+    /** Thrown when the HTTPS endpoint returns a non-2xx status (e.g. Tailscale Serve HTTP 502 while desktop starts). */
+    static final class HttpStatusException extends IOException {
+        final int statusCode;
+
+        HttpStatusException(int statusCode, String message) {
+            super(message);
+            this.statusCode = statusCode;
+        }
+    }
+
     /** Thrown when desktop refuses an upload with HTTP 409 because of an active tombstone. */
     static final class TombstonedException extends IOException {
         final String tombstoneId;
@@ -155,7 +172,11 @@ final class MoverApi {
     }
 
     JSONObject info() throws Exception {
-        return getJson("/v1/info");
+        return getJson("/v1/info", 8000, 15000);
+    }
+
+    JSONObject info(int connectTimeoutMs, int readTimeoutMs) throws Exception {
+        return getJson("/v1/info", connectTimeoutMs, readTimeoutMs);
     }
 
     JSONObject list(String rootId, String relativePath) throws Exception {
@@ -360,12 +381,12 @@ final class MoverApi {
                 listener.onProgress(sent, totalBytes >= 0 ? totalBytes : sent);
             }
             int code = conn.getResponseCode();
-            if (code == 401 || code == 403) throw new IOException("Desktop rejected the transfer token.");
+            if (code == 401 || code == 403) throw new AuthRejectedException("Desktop rejected the transfer token.");
             if (code == 409) {
                 throw parseTombstoneConflict(conn);
             }
             if (code != 200 && code != 201) {
-                throw new IOException(readServerError(conn, code));
+                throw new HttpStatusException(code, readServerError(conn, code));
             }
             return readJsonBody(conn.getInputStream());
         } finally {
@@ -384,9 +405,9 @@ final class MoverApi {
         HttpsURLConnection conn = open(path, "GET", 15000, 60000);
         try {
             int code = conn.getResponseCode();
-            if (code == 401 || code == 403) throw new IOException("Desktop rejected the transfer token.");
+            if (code == 401 || code == 403) throw new AuthRejectedException("Desktop rejected the transfer token.");
             if (code != 200) {
-                throw new IOException(readServerError(conn, code));
+                throw new HttpStatusException(code, readServerError(conn, code));
             }
             long total = conn.getContentLengthLong();
             MessageDigest md = MessageDigest.getInstance("SHA-256");
@@ -419,13 +440,17 @@ final class MoverApi {
     }
 
     private JSONObject getJson(String path) throws Exception {
-        HttpsURLConnection conn = open(path, "GET", 8000, 15000);
+        return getJson(path, 8000, 15000);
+    }
+
+    private JSONObject getJson(String path, int connectMs, int readMs) throws Exception {
+        HttpsURLConnection conn = open(path, "GET", connectMs, readMs);
         conn.setRequestProperty("Accept", "application/json");
         try {
             int code = conn.getResponseCode();
-            if (code == 401 || code == 403) throw new IOException("Desktop rejected the transfer token.");
+            if (code == 401 || code == 403) throw new AuthRejectedException("Desktop rejected the transfer token.");
             if (code != 200) {
-                throw new IOException(readServerError(conn, code));
+                throw new HttpStatusException(code, readServerError(conn, code));
             }
             return readJsonBody(conn.getInputStream());
         } finally {
@@ -438,9 +463,9 @@ final class MoverApi {
         conn.setRequestProperty("Accept", "application/json");
         try {
             int code = conn.getResponseCode();
-            if (code == 401 || code == 403) throw new IOException("Desktop rejected the transfer token.");
+            if (code == 401 || code == 403) throw new AuthRejectedException("Desktop rejected the transfer token.");
             if (code != 200) {
-                throw new IOException(readServerError(conn, code));
+                throw new HttpStatusException(code, readServerError(conn, code));
             }
             return readJsonBody(conn.getInputStream());
         } finally {
@@ -461,9 +486,9 @@ final class MoverApi {
                 out.flush();
             }
             int code = conn.getResponseCode();
-            if (code == 401 || code == 403) throw new IOException("Desktop rejected the transfer token.");
+            if (code == 401 || code == 403) throw new AuthRejectedException("Desktop rejected the transfer token.");
             if (code != expectedCode && code != 200 && code != 201) {
-                throw new IOException(readServerError(conn, code));
+                throw new HttpStatusException(code, readServerError(conn, code));
             }
             return readJsonBody(conn.getInputStream());
         } finally {

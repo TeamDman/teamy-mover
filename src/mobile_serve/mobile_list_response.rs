@@ -3,6 +3,7 @@ use facet::Facet;
 
 /// Directory listing returned by `GET /v1/list`.
 #[derive(Clone, Debug, Eq, Facet, PartialEq)]
+#[facet(deny_unknown_fields)]
 pub struct MobileListResponse {
     /// Root identifier (`inbox` or `share-N`).
     pub root: String,

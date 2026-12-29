@@ -1,7 +1,17 @@
 package app.teamy.mover;
 
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.net.ConnectException;
+import java.net.SocketTimeoutException;
+import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.Calendar;
+import java.util.List;
+import java.util.Locale;
+import java.util.TimeZone;
+import javax.net.ssl.SSLException;
 
 public final class MoverApiTest {
     public static void main(String[] args) throws Exception {
@@ -23,7 +33,225 @@ public final class MoverApiTest {
         testJpegPayloadHashMatchesRust();
         testMimeTypeGuessing();
         testClipboardHelpers();
+        testFileTimestampFormatting();
+        testRemoteEntrySorting();
+        testAutoConnectStateMachine();
+        testWavingDotGridWaveMath();
         System.out.println("MoverApiTest passed.");
+    }
+
+    private static long utcMillis(int year, int month1Based, int day, int hour, int minute, int second) {
+        Calendar cal = Calendar.getInstance(TimeZone.getTimeZone("UTC"), Locale.US);
+        cal.clear();
+        cal.set(year, month1Based - 1, day, hour, minute, second);
+        return cal.getTimeInMillis();
+    }
+
+    private static void testFileTimestampFormatting() {
+        TimeZone utc = TimeZone.getTimeZone("UTC");
+        long now = utcMillis(2026, 12, 29, 17, 16, 0);
+
+        // Fallback resolution from optional modified_unix_ms + legacy modified_unix seconds.
+        assertEquals("1760000600750",
+                String.valueOf(FileTimestampFormatter.resolveModifiedUnixMs(Long.valueOf(1_760_000_600_750L), 1_760_000_600L)),
+                "resolve prefers ms");
+        assertEquals("1760000600000",
+                String.valueOf(FileTimestampFormatter.resolveModifiedUnixMs(null, 1_760_000_600L)),
+                "resolve falls back to legacy seconds");
+        assertEquals("0",
+                String.valueOf(FileTimestampFormatter.resolveModifiedUnixMs(Long.valueOf(0L), 0L)),
+                "resolve unknown timestamp");
+
+        // Unavailable timestamp renders empty.
+        assertEquals("", FileTimestampFormatter.formatActivityTimestamp(0L, now, utc), "zero ts");
+        assertEquals("", FileTimestampFormatter.formatActivityTimestamp(-5L, now, utc), "negative ts");
+
+        // Today: just now, seconds, minutes, hours + 24h clock time.
+        assertEquals("just now · 17:15",
+                FileTimestampFormatter.formatActivityTimestamp(now - 5_000L, now, utc), "5s ago");
+        assertEquals("35s ago · 17:15",
+                FileTimestampFormatter.formatActivityTimestamp(now - 35_000L, now, utc), "35s ago");
+        assertEquals("2m ago · 17:14",
+                FileTimestampFormatter.formatActivityTimestamp(now - 120_000L, now, utc), "2m ago");
+        assertEquals("3h ago · 14:16",
+                FileTimestampFormatter.formatActivityTimestamp(now - 3L * 3_600_000L, now, utc), "3h ago");
+
+        // Minor desktop-vs-phone future clock skew stays calm ("just now · HH:mm").
+        assertEquals("just now · 17:16",
+                FileTimestampFormatter.formatActivityTimestamp(now + 30_000L, now, utc), "minor clock skew");
+        // Larger future timestamps show explicit date.
+        assertEquals("Dec 29 19:16",
+                FileTimestampFormatter.formatActivityTimestamp(now + 2L * 3_600_000L, now, utc), "future same year");
+
+        // Yesterday, earlier same year, and previous year.
+        long yesterdayEvening = utcMillis(2026, 12, 28, 19, 22, 0);
+        assertEquals("Yesterday 19:22",
+                FileTimestampFormatter.formatActivityTimestamp(yesterdayEvening, now, utc), "yesterday");
+        long twoDaysAgo = utcMillis(2026, 12, 27, 14, 40, 0);
+        assertEquals("Dec 27 14:40",
+                FileTimestampFormatter.formatActivityTimestamp(twoDaysAgo, now, utc), "earlier same year");
+        long lastYear = utcMillis(2025, 12, 27, 14, 40, 0);
+        assertEquals("Dec 27, 2025 14:40",
+                FileTimestampFormatter.formatActivityTimestamp(lastYear, now, utc), "previous year");
+
+        // Midnight crossing: 7m ago at 00:05 stays relative; 8h ago shows Yesterday (including across year boundary!).
+        long earlyNewYear = utcMillis(2027, 1, 1, 0, 5, 0);
+        long lateNewYearEve = utcMillis(2026, 12, 31, 23, 58, 0);
+        assertEquals("7m ago · 23:58",
+                FileTimestampFormatter.formatActivityTimestamp(lateNewYearEve, earlyNewYear, utc), "midnight crossing <1h");
+        long morningNewYear = utcMillis(2027, 1, 1, 9, 30, 0);
+        assertEquals("Yesterday 23:58",
+                FileTimestampFormatter.formatActivityTimestamp(lateNewYearEve, morningNewYear, utc), "yesterday across year boundary");
+
+        // Freshness accent window (<= 15m).
+        if (!FileTimestampFormatter.isFresh(now - 2L * 60_000L, now)) {
+            throw new AssertionError("2m ago should be fresh");
+        }
+        if (FileTimestampFormatter.isFresh(now - 20L * 60_000L, now)) {
+            throw new AssertionError("20m ago should not be fresh");
+        }
+        if (FileTimestampFormatter.isFresh(0L, now)) {
+            throw new AssertionError("0L should not be fresh");
+        }
+
+        // Combined file/folder metadata rows.
+        assertEquals("1.50 MiB · 2m ago · 17:14",
+                FileTimestampFormatter.formatFileMeta(false, 1_572_864L, now - 120_000L, now, utc), "file meta");
+        assertEquals("512 B",
+                FileTimestampFormatter.formatFileMeta(false, 512L, 0L, now, utc), "file meta no ts");
+        assertEquals("Folder · Yesterday 19:22",
+                FileTimestampFormatter.formatFileMeta(true, 0L, yesterdayEvening, now, utc), "dir meta");
+        assertEquals("Folder",
+                FileTimestampFormatter.formatFileMeta(true, 0L, 0L, now, utc), "dir meta no ts");
+    }
+
+    private static void testRemoteEntrySorting() {
+        List<RemoteEntry> input = Arrays.asList(
+                new RemoteEntry("teamy-mover-android-0.3.1.apk", false, 1000L, 1_760_000_100_000L, 0L),
+                new RemoteEntry("beta.apk", false, 1000L, 1_760_000_500_000L, 0L),
+                new RemoteEntry("Alpha.apk", false, 1000L, 1_760_000_500_000L, 0L),
+                new RemoteEntry("teamy-mover-android-0.3.2-signed.apk", false, 2000L, 1_760_000_900_000L, 0L),
+                new RemoteEntry("archive", true, 0L, 1_760_000_010_000L, 0L));
+
+        List<RemoteEntry> byNewest = RemoteEntry.sorted(input, RemoteEntry.SortMode.NEWEST);
+        assertEquals("archive", byNewest.get(0).name, "newest[0] dir first");
+        assertEquals("teamy-mover-android-0.3.2-signed.apk", byNewest.get(1).name, "newest[1] freshest apk");
+        assertEquals("Alpha.apk", byNewest.get(2).name, "newest[2] tie alpha");
+        assertEquals("beta.apk", byNewest.get(3).name, "newest[3] tie beta");
+        assertEquals("teamy-mover-android-0.3.1.apk", byNewest.get(4).name, "newest[4] oldest");
+
+        List<RemoteEntry> byName = RemoteEntry.sorted(input, RemoteEntry.SortMode.NAME);
+        assertEquals("archive", byName.get(0).name, "name[0] dir first");
+        assertEquals("Alpha.apk", byName.get(1).name, "name[1]");
+        assertEquals("beta.apk", byName.get(2).name, "name[2]");
+        assertEquals("teamy-mover-android-0.3.1.apk", byName.get(3).name, "name[3]");
+        assertEquals("teamy-mover-android-0.3.2-signed.apk", byName.get(4).name, "name[4]");
+    }
+
+    private static void testAutoConnectStateMachine() {
+        // Bounded exponential backoff delays.
+        long[] expectedDelays = { 1_000L, 1_500L, 2_500L, 4_000L, 6_000L, 8_000L, 8_000L, 8_000L };
+        for (int i = 0; i < expectedDelays.length; i++) {
+            assertEquals(String.valueOf(expectedDelays[i]),
+                    String.valueOf(AutoConnectState.retryDelayMs(i + 1)),
+                    "retryDelayMs(" + (i + 1) + ")");
+        }
+
+        AutoConnectState state = new AutoConnectState();
+        assertEquals("IDLE", state.phase().name(), "initial phase");
+        int gen1 = state.begin();
+        assertEquals("CONNECTING", state.phase().name(), "after begin");
+        assertEquals("Connecting…", state.headline(), "initial headline");
+        assertEquals("", state.quietDetail(0), "initial quiet detail");
+        assertEquals("2 files ready to send", state.quietDetail(2), "initial share detail");
+
+        // Transient 502 while desktop starts -> bounded retry.
+        AutoConnectState.RetryDecision d1 = state.onAttemptFailed(
+                gen1, new MoverApi.HttpStatusException(502, "Desktop returned HTTP 502."));
+        if (d1.ignored || !d1.shouldRetry || d1.authRejected) {
+            throw new AssertionError("HTTP 502 should retry");
+        }
+        assertEquals("1000", String.valueOf(d1.delayMs), "1st retry delay");
+        assertEquals("WAITING_RETRY", state.phase().name(), "phase waiting retry");
+        assertEquals("Waiting for desktop…", state.headline(), "retry headline");
+        assertEquals("Desktop server offline · retrying automatically", state.quietDetail(0), "502 detail");
+
+        // Stale generation failure is ignored.
+        AutoConnectState.RetryDecision stale = state.onAttemptFailed(gen1 - 1, new ConnectException("refused"));
+        if (!stale.ignored) {
+            throw new AssertionError("Stale generation must be ignored");
+        }
+
+        // Advance to attempt 2, simulate DNS unresolved while Tailscale wakes up.
+        if (!state.beginNextAttempt(gen1)) {
+            throw new AssertionError("Expected beginNextAttempt to succeed");
+        }
+        assertEquals("2", String.valueOf(state.attempt()), "attempt 2");
+        AutoConnectState.RetryDecision d2 = state.onAttemptFailed(gen1, new UnknownHostException("ts.net"));
+        if (!d2.shouldRetry || d2.delayMs != 1_500L) {
+            throw new AssertionError("2nd retry should wait 1500ms");
+        }
+        assertEquals("Waiting for Tailscale · retrying automatically", state.quietDetail(0), "dns detail");
+
+        // Advance to attempt 3 -> server responds -> connected!
+        if (!state.beginNextAttempt(gen1)) {
+            throw new AssertionError("Expected attempt 3");
+        }
+        if (!state.onConnected(gen1)) {
+            throw new AssertionError("Expected onConnected to succeed");
+        }
+        assertEquals("CONNECTED", state.phase().name(), "connected phase");
+        if (state.isActive()) {
+            throw new AssertionError("Connected state must not be active");
+        }
+
+        // Auth rejection must stop retrying immediately rather than looping forever.
+        int gen2 = state.begin();
+        AutoConnectState.RetryDecision auth = state.onAttemptFailed(
+                gen2, new MoverApi.AuthRejectedException("Desktop rejected the transfer token."));
+        if (auth.ignored || auth.shouldRetry || !auth.authRejected) {
+            throw new AssertionError("Auth rejection must stop retries");
+        }
+        assertEquals("AUTH_REJECTED", state.phase().name(), "auth rejected phase");
+        assertEquals("Desktop rejected the transfer token.", auth.message, "auth message");
+
+        // Cancel invalidates active generation so late callbacks are ignored.
+        int gen3 = state.begin();
+        state.cancel();
+        assertEquals("IDLE", state.phase().name(), "cancelled phase");
+        if (state.onConnected(gen3)) {
+            throw new AssertionError("Cancelled generation must not connect");
+        }
+        if (!state.onAttemptFailed(gen3, new SocketTimeoutException("late")).ignored) {
+            throw new AssertionError("Cancelled generation failure must be ignored");
+        }
+        if (!state.onAttemptFailed(gen3, new SSLException("late")).ignored) {
+            throw new AssertionError("Cancelled SSL failure must be ignored");
+        }
+        if (!state.onAttemptFailed(gen3, new IOException("late")).ignored) {
+            throw new AssertionError("Cancelled IO failure must be ignored");
+        }
+    }
+
+    private static void testWavingDotGridWaveMath() {
+        double min = Double.POSITIVE_INFINITY;
+        double max = Double.NEGATIVE_INFINITY;
+        for (int p = 0; p < 16; p++) {
+            double phase = p * 0.4;
+            for (int r = 0; r < 12; r++) {
+                for (int c = 0; c < 12; c++) {
+                    double v = WavingDotGridView.waveSample(c, r, phase);
+                    if (Double.isNaN(v) || Double.isInfinite(v) || v < -1.0001 || v > 1.0001) {
+                        throw new AssertionError("waveSample out of bounds: " + v);
+                    }
+                    if (v < min) min = v;
+                    if (v > max) max = v;
+                }
+            }
+        }
+        if (!(min < -0.5 && max > 0.5)) {
+            throw new AssertionError("waveSample range too narrow: [" + min + ", " + max + "]");
+        }
     }
 
     private static void testClipboardHelpers() {
