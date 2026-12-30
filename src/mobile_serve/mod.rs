@@ -1,3 +1,6 @@
+mod apk_manifest_reader;
+mod apk_version_cache;
+mod apk_version_info;
 mod connection_string_report;
 mod live_mobile_server_config;
 mod mobile_backup_check_item;
@@ -28,6 +31,11 @@ mod serve_profile_config;
 mod serve_share_list_report;
 mod tailscale_serve_origin;
 
+pub use apk_manifest_reader::extract_apk_version_from_bytes;
+pub use apk_manifest_reader::extract_apk_version_from_path;
+pub use apk_manifest_reader::parse_axml_manifest;
+pub use apk_version_cache::ApkVersionCache;
+pub use apk_version_info::ApkVersionInfo;
 pub use connection_string_report::ConnectionStringReport;
 pub use live_mobile_server_config::LiveMobileServerConfig;
 pub use mobile_backup_check_item::MobileBackupCheckItem;

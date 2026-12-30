@@ -33,6 +33,7 @@ import android.text.Spanned;
 import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.text.style.ForegroundColorSpan;
+import android.text.style.StyleSpan;
 import android.view.Gravity;
 import android.view.View;
 import android.view.WindowInsets;
@@ -92,13 +93,21 @@ public final class MainActivity extends Activity {
         final String mimeType;
         final String displayLocation;
         final long size;
+        final ApkVersionInfo apkVersion;
 
-        RecentDownload(String name, Uri uri, String mimeType, String displayLocation, long size) {
+        RecentDownload(
+                String name,
+                Uri uri,
+                String mimeType,
+                String displayLocation,
+                long size,
+                ApkVersionInfo apkVersion) {
             this.name = name;
             this.uri = uri;
             this.mimeType = mimeType;
             this.displayLocation = displayLocation;
             this.size = size;
+            this.apkVersion = apkVersion;
         }
     }
 
@@ -509,7 +518,7 @@ public final class MainActivity extends Activity {
         browseExec.execute(() -> {
             try {
                 List<LocalDocuments.LocalItem> listed =
-                        LocalDocuments.listTreeChildren(getContentResolver(), tree, parentDoc);
+                        LocalDocuments.listTreeChildren(this, getContentResolver(), tree, parentDoc);
                 runOnUiThread(() -> {
                     localEntries = listed;
                     localStatus = listed.size() + " item" + (listed.size() == 1 ? "" : "s");
@@ -1226,7 +1235,8 @@ public final class MainActivity extends Activity {
                         item.isDir,
                         item.size,
                         item.lastModifiedMs,
-                        nowMs);
+                        nowMs,
+                        item.apkVersion);
                 row.addView(textCol, new LinearLayout.LayoutParams(0, -2, 1));
                 if (!item.isDir) {
                     row.addView(compactButton(LocalDocuments.isApkFilename(item.name) ? "Install" : "Open",
@@ -1350,7 +1360,8 @@ public final class MainActivity extends Activity {
                     entry.isDir,
                     entry.size,
                     entry.modifiedUnixMs,
-                    nowMs);
+                    nowMs,
+                    entry.apkVersion);
             row.addView(textCol, new LinearLayout.LayoutParams(0, -2, 1));
             row.setOnClickListener(v -> {
                 if (entry.isDir) {
@@ -1371,7 +1382,8 @@ public final class MainActivity extends Activity {
             boolean isDir,
             long sizeBytes,
             long modifiedMs,
-            long nowMs) {
+            long nowMs,
+            ApkVersionInfo apkVersion) {
         LinearLayout col = column();
         TextView nameView = label(displayName, 14, FG);
         if (emphasizeName) {
@@ -1382,7 +1394,15 @@ public final class MainActivity extends Activity {
 
         String ts = FileTimestampFormatter.formatActivityTimestamp(modifiedMs, nowMs);
         String prefix = isDir ? "Folder" : MoverApi.formatBytes(sizeBytes);
-        SpannableStringBuilder meta = new SpannableStringBuilder(prefix);
+        SpannableStringBuilder meta = new SpannableStringBuilder();
+        String apkBadge = (!isDir && apkVersion != null) ? apkVersion.displayBadge() : "";
+        if (!apkBadge.isEmpty()) {
+            meta.append(apkBadge);
+            meta.setSpan(new ForegroundColorSpan(GREEN), 0, apkBadge.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            meta.setSpan(new StyleSpan(Typeface.BOLD), 0, apkBadge.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            meta.append(" · ");
+        }
+        meta.append(prefix);
         if (!ts.isEmpty()) {
             meta.append(" · ");
             int tsStart = meta.length();
@@ -2229,10 +2249,16 @@ public final class MainActivity extends Activity {
             return;
         }
         String openLabel = LocalDocuments.isApkFilename(item.name) ? "Install APK" : "Open";
+        String apkSummary = item.apkVersion != null ? item.apkVersion.formatDialogSummary() : "";
+        StringBuilder msg = new StringBuilder();
+        if (!apkSummary.isEmpty()) {
+            msg.append(apkSummary).append("\n");
+        }
+        msg.append(MoverApi.formatBytes(item.size)).append("\n\n")
+                .append("Open this file on your phone, or stream it to Desktop Inbox with SHA-256 verification.");
         new AlertDialog.Builder(this)
                 .setTitle(item.name)
-                .setMessage(MoverApi.formatBytes(item.size) + "\n\n"
-                        + "Open this file on your phone, or stream it to Desktop Inbox with SHA-256 verification.")
+                .setMessage(msg.toString())
                 .setNegativeButton("Cancel", null)
                 .setNeutralButton(openLabel, (d, w) -> openLocalFile(item.uri, item.name, null))
                 .setPositiveButton("Push →", (d, w) -> pushSingleItem(item, false, -1))
@@ -2331,20 +2357,32 @@ public final class MainActivity extends Activity {
             return;
         }
         boolean isApk = LocalDocuments.isApkFilename(entry.name);
+        String title = isApk ? "Download APK to Phone?" : "Download to Phone?";
         String openLabel = isApk ? "← Download & Install" : "← Download & Open";
         String meta = FileTimestampFormatter.formatFileMeta(
                 false, entry.size, entry.modifiedUnixMs, System.currentTimeMillis());
+        String apkSummary = entry.apkVersion != null ? entry.apkVersion.formatDialogSummary() : "";
+        StringBuilder msg = new StringBuilder();
+        msg.append(entry.name);
+        if (!apkSummary.isEmpty()) {
+            msg.append("\n").append(apkSummary);
+        }
+        msg.append("\n").append(meta);
+        msg.append("\n\nSaves into Downloads/TeamyMover/ on this phone.");
         new AlertDialog.Builder(this)
-                .setTitle("Download to Phone?")
-                .setMessage(entry.name + "\n" + meta + "\n\n"
-                        + "Saves into Downloads/TeamyMover/ on this phone.")
+                .setTitle(title)
+                .setMessage(msg.toString())
                 .setNegativeButton("Cancel", null)
-                .setNeutralButton("← Download only", (d, w) -> pullRemoteFile(entry.name, entry.size, false))
-                .setPositiveButton(openLabel, (d, w) -> pullRemoteFile(entry.name, entry.size, true))
+                .setNeutralButton("← Download only", (d, w) -> pullRemoteFile(entry.name, entry.size, entry.apkVersion, false))
+                .setPositiveButton(openLabel, (d, w) -> pullRemoteFile(entry.name, entry.size, entry.apkVersion, true))
                 .show();
     }
 
-    private void pullRemoteFile(final String name, final long expectedSize, final boolean openAfterDownload) {
+    private void pullRemoteFile(
+            final String name,
+            final long expectedSize,
+            final ApkVersionInfo apkVersion,
+            final boolean openAfterDownload) {
         if (api == null || transferBusy) return;
         final MoverApi client = api;
         final String rootId = remoteRootId;
@@ -2382,7 +2420,7 @@ public final class MainActivity extends Activity {
                 runOnUiThread(() -> {
                     transferBusy = false;
                     if (savedUri != null) {
-                        recentDownloads.add(0, new RecentDownload(name, savedUri, mimeType, destLabel, savedBytes));
+                        recentDownloads.add(0, new RecentDownload(name, savedUri, mimeType, destLabel, savedBytes, apkVersion));
                         while (recentDownloads.size() > 8) {
                             recentDownloads.remove(recentDownloads.size() - 1);
                         }
@@ -2423,7 +2461,10 @@ public final class MainActivity extends Activity {
             itemRow.setPadding(0, dp(3), 0, dp(3));
             boolean isApk = LocalDocuments.isApkFilename(dl.name);
             String icon = isApk ? "📦 " : "📄 ";
-            TextView tv = label(icon + dl.name + "\n" + MoverApi.formatBytes(dl.size) + " · " + dl.displayLocation, 12, FG);
+            String badge = dl.apkVersion != null ? dl.apkVersion.displayBadge() : "";
+            String subline = (badge.isEmpty() ? "" : (badge + " · "))
+                    + MoverApi.formatBytes(dl.size) + " · " + dl.displayLocation;
+            TextView tv = label(icon + dl.name + "\n" + subline, 12, FG);
             tv.setPadding(0, 0, dp(6), 0);
             itemRow.addView(tv, new LinearLayout.LayoutParams(0, -2, 1));
             Button openBtn = compactButton(isApk ? "Install" : "Open",

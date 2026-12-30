@@ -4,6 +4,8 @@ import android.content.ContentResolver;
 import android.content.ContentUris;
 import android.content.ContentValues;
 import android.content.Context;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Build;
@@ -33,18 +35,31 @@ final class LocalDocuments {
         final boolean isDir;
         final long size;
         final long lastModifiedMs;
+        final ApkVersionInfo apkVersion;
 
         LocalItem(Uri uri, String documentId, String name, boolean isDir, long size) {
-            this(uri, documentId, name, isDir, size, 0L);
+            this(uri, documentId, name, isDir, size, 0L, null);
         }
 
         LocalItem(Uri uri, String documentId, String name, boolean isDir, long size, long lastModifiedMs) {
+            this(uri, documentId, name, isDir, size, lastModifiedMs, null);
+        }
+
+        LocalItem(
+                Uri uri,
+                String documentId,
+                String name,
+                boolean isDir,
+                long size,
+                long lastModifiedMs,
+                ApkVersionInfo apkVersion) {
             this.uri = uri;
             this.documentId = documentId;
             this.name = name;
             this.isDir = isDir;
             this.size = size;
             this.lastModifiedMs = Math.max(0L, lastModifiedMs);
+            this.apkVersion = isDir ? null : apkVersion;
         }
     }
 
@@ -192,6 +207,14 @@ final class LocalDocuments {
     }
 
     static List<LocalItem> listTreeChildren(ContentResolver resolver, Uri treeUri, String parentDocId) {
+        return listTreeChildren(null, resolver, treeUri, parentDocId);
+    }
+
+    static List<LocalItem> listTreeChildren(
+            Context context,
+            ContentResolver resolver,
+            Uri treeUri,
+            String parentDocId) {
         List<LocalItem> items = new ArrayList<>();
         Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId);
         String[] projection = new String[] {
@@ -212,7 +235,17 @@ final class LocalDocuments {
                     if (docId == null || name == null || name.isEmpty()) continue;
                     boolean isDir = DocumentsContract.Document.MIME_TYPE_DIR.equals(mime);
                     Uri docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId);
-                    items.add(new LocalItem(docUri, docId, name, isDir, isDir ? 0L : size, modifiedMs));
+                    ApkVersionInfo apkVersion = (!isDir && context != null)
+                            ? readLocalApkVersion(context, docUri, docId, name)
+                            : null;
+                    items.add(new LocalItem(
+                            docUri,
+                            docId,
+                            name,
+                            isDir,
+                            isDir ? 0L : size,
+                            modifiedMs,
+                            apkVersion));
                 }
             }
         }
@@ -226,6 +259,51 @@ final class LocalDocuments {
             }
         });
         return items;
+    }
+
+    /**
+     * Best-effort local APK version extraction via Android's {@link PackageManager#getPackageArchiveInfo}
+     * when a direct readable file path is available for the document. Never copies large files or fails
+     * directory browsing.
+     */
+    @SuppressWarnings("deprecation")
+    static ApkVersionInfo readLocalApkVersion(Context context, Uri uri, String docId, String name) {
+        if (context == null || !isApkFilename(name)) return null;
+        try {
+            File file = resolveReadableLocalFile(uri, docId);
+            if (file == null || !file.isFile() || !file.canRead()) {
+                return null;
+            }
+            PackageManager pm = context.getPackageManager();
+            if (pm == null) return null;
+            PackageInfo info = pm.getPackageArchiveInfo(file.getAbsolutePath(), 0);
+            if (info == null) return null;
+            long versionCode = Build.VERSION.SDK_INT >= 28
+                    ? info.getLongVersionCode()
+                    : (long) info.versionCode;
+            return ApkVersionInfo.of(info.packageName, info.versionName, Long.valueOf(versionCode));
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static File resolveReadableLocalFile(Uri uri, String docId) {
+        if (uri != null && "file".equalsIgnoreCase(uri.getScheme())) {
+            String path = uri.getPath();
+            if (path != null && !path.isEmpty()) {
+                return new File(path);
+            }
+        }
+        if (docId != null && docId.startsWith("primary:")) {
+            String rel = docId.substring("primary:".length());
+            if (!rel.isEmpty() && !rel.contains("..")) {
+                File root = Environment.getExternalStorageDirectory();
+                if (root != null) {
+                    return new File(root, rel);
+                }
+            }
+        }
+        return null;
     }
 
     static List<BackupCandidate> scanMediaStore(ContentResolver resolver, boolean cameraOnly) {

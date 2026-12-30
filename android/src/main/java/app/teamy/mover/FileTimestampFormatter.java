@@ -103,12 +103,26 @@ final class FileTimestampFormatter {
             long modifiedMs,
             long nowMs,
             TimeZone timeZone) {
+        return formatFileMeta(isDir, sizeBytes, modifiedMs, nowMs, timeZone, null);
+    }
+
+    static String formatFileMeta(
+            boolean isDir,
+            long sizeBytes,
+            long modifiedMs,
+            long nowMs,
+            TimeZone timeZone,
+            String apkVersionBadge) {
         String ts = formatActivityTimestamp(modifiedMs, nowMs, timeZone);
         if (isDir) {
             return ts.isEmpty() ? "Folder" : ("Folder · " + ts);
         }
         String size = MoverApi.formatBytes(sizeBytes);
-        return ts.isEmpty() ? size : (size + " · " + ts);
+        String base = ts.isEmpty() ? size : (size + " · " + ts);
+        if (apkVersionBadge != null && !apkVersionBadge.isEmpty()) {
+            return apkVersionBadge + " · " + base;
+        }
+        return base;
     }
 
     private static boolean isSameDay(Calendar a, Calendar b) {

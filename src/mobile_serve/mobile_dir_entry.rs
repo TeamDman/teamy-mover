@@ -1,3 +1,4 @@
+use super::ApkVersionInfo;
 use facet::Facet;
 use std::cmp::Ordering;
 
@@ -19,6 +20,9 @@ pub struct MobileDirEntry {
     /// Creation timestamp as whole Unix milliseconds (UTC), when available from the OS.
     #[facet(default)]
     pub created_unix_ms: Option<i64>,
+    /// Extracted Android manifest version and package metadata for `.apk` entries, when readable.
+    #[facet(default, skip_serializing_if = Option::is_none)]
+    pub apk_version: Option<ApkVersionInfo>,
 }
 
 impl MobileDirEntry {
@@ -51,6 +55,7 @@ impl MobileDirEntry {
 
 #[cfg(test)]
 mod tests {
+    use super::ApkVersionInfo;
     use super::MobileDirEntry;
 
     #[test]
@@ -63,24 +68,45 @@ mod tests {
         assert_eq!(entry.modified_unix, 1_760_000_123);
         assert_eq!(entry.modified_unix_ms, None);
         assert_eq!(entry.created_unix_ms, None);
+        assert_eq!(entry.apk_version, None);
         assert_eq!(entry.effective_modified_unix_ms(), 1_760_000_123_000);
         Ok(())
     }
 
     #[test]
-    fn round_trips_millisecond_and_created_timestamps() -> eyre::Result<()> {
+    fn round_trips_millisecond_created_timestamps_and_optional_apk_version() -> eyre::Result<()> {
+        let plain = MobileDirEntry {
+            name: "notes.txt".to_owned(),
+            is_dir: false,
+            size: 42,
+            modified_unix: 1_760_000_600,
+            modified_unix_ms: Some(1_760_000_600_750),
+            created_unix_ms: Some(1_760_000_599_120),
+            apk_version: None,
+        };
+        let encoded_plain = facet_json::to_string(&plain)?;
+        assert!(!encoded_plain.contains("apk_version"));
+
         let entry = MobileDirEntry {
-            name: "teamy-mover-android-0.3.2-signed.apk".to_owned(),
+            name: "teamy-mover-android-0.3.3.apk".to_owned(),
             is_dir: false,
             size: 128_512,
             modified_unix: 1_760_000_600,
             modified_unix_ms: Some(1_760_000_600_750),
             created_unix_ms: Some(1_760_000_599_120),
+            apk_version: Some(ApkVersionInfo {
+                package_name: Some("app.teamy.mover".to_owned()),
+                version_name: Some("0.3.3".to_owned()),
+                version_code: Some(7),
+            }),
         };
         let encoded = facet_json::to_string(&entry)?;
         assert!(encoded.contains("\"modified_unix\":1760000600"));
         assert!(encoded.contains("\"modified_unix_ms\":1760000600750"));
         assert!(encoded.contains("\"created_unix_ms\":1760000599120"));
+        assert!(encoded.contains("\"apk_version\""));
+        assert!(encoded.contains("\"version_name\":\"0.3.3\""));
+        assert!(encoded.contains("\"version_code\":7"));
         let decoded: MobileDirEntry = facet_json::from_str(&encoded)?;
         assert_eq!(decoded, entry);
         assert_eq!(decoded.effective_modified_unix_ms(), 1_760_000_600_750);
@@ -97,6 +123,7 @@ mod tests {
                 modified_unix: 1_760_000_100,
                 modified_unix_ms: Some(1_760_000_100_000),
                 created_unix_ms: None,
+                apk_version: None,
             },
             MobileDirEntry {
                 name: "Beta.apk".to_owned(),
@@ -105,6 +132,7 @@ mod tests {
                 modified_unix: 1_760_000_500,
                 modified_unix_ms: Some(1_760_000_500_200),
                 created_unix_ms: None,
+                apk_version: None,
             },
             MobileDirEntry {
                 name: "alpha.apk".to_owned(),
@@ -113,6 +141,7 @@ mod tests {
                 modified_unix: 1_760_000_500,
                 modified_unix_ms: Some(1_760_000_500_200),
                 created_unix_ms: None,
+                apk_version: None,
             },
             MobileDirEntry {
                 name: "subsecond-newest.apk".to_owned(),
@@ -121,6 +150,7 @@ mod tests {
                 modified_unix: 1_760_000_500,
                 modified_unix_ms: Some(1_760_000_500_850),
                 created_unix_ms: None,
+                apk_version: None,
             },
             MobileDirEntry {
                 name: "docs".to_owned(),
@@ -129,6 +159,7 @@ mod tests {
                 modified_unix: 1_760_000_010,
                 modified_unix_ms: Some(1_760_000_010_000),
                 created_unix_ms: None,
+                apk_version: None,
             },
         ];
 

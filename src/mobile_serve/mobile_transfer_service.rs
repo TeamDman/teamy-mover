@@ -1,3 +1,4 @@
+use super::ApkVersionCache;
 use super::LiveMobileServerConfig;
 use super::MobileBackupCheckRequest;
 use super::MobileBackupCheckResponse;
@@ -69,6 +70,7 @@ const HEADER_DEVICE_ID: &str = "x-device-id";
 pub struct MobileTransferService {
     live_config: LiveMobileServerConfig,
     clipboard: Arc<SharedClipboardStore>,
+    apk_version_cache: Arc<ApkVersionCache>,
     staging_seq: AtomicU64,
 }
 
@@ -97,13 +99,14 @@ impl MobileTransferService {
     /// Construct a transfer service backed by an externally shared [`LiveMobileServerConfig`] and
     /// [`SharedClipboardStore`] so configuration updates take effect live without restarting HTTP.
     #[must_use]
-    pub const fn open_with_live_state(
+    pub fn open_with_live_state(
         live_config: LiveMobileServerConfig,
         clipboard: Arc<SharedClipboardStore>,
     ) -> Self {
         Self {
             live_config,
             clipboard,
+            apk_version_cache: Arc::new(ApkVersionCache::new()),
             staging_seq: AtomicU64::new(1),
         }
     }
@@ -317,7 +320,8 @@ impl MobileTransferService {
             return error_response(StatusCode::NOT_FOUND, "unknown share root");
         };
 
-        let result = spawn_blocking(move || list_directory(&root, &rel_path)).await;
+        let apk_cache = Arc::clone(&self.apk_version_cache);
+        let result = spawn_blocking(move || list_directory(&root, &rel_path, &apk_cache)).await;
         match result {
             Ok(Ok(response)) => json_response(StatusCode::OK, &response),
             Ok(Err((status, msg))) => error_response(status, &msg),
@@ -1047,6 +1051,7 @@ fn split_filename(name: &str) -> (&str, &str) {
 fn list_directory(
     root: &super::MobileShareRoot,
     rel_path: &str,
+    apk_cache: &ApkVersionCache,
 ) -> Result<MobileListResponse, (StatusCode, String)> {
     let (normalized, resolved) = root
         .resolve_relative(rel_path)
@@ -1069,7 +1074,8 @@ fn list_directory(
         if name.starts_with(".teamy-mover-upload-") || name.starts_with(".teamy-mover-backup-") {
             continue;
         }
-        let Ok(entry_meta) = fs::symlink_metadata(entry.path()) else {
+        let entry_path = entry.path();
+        let Ok(entry_meta) = fs::symlink_metadata(&entry_path) else {
             continue;
         };
         if is_symlink_or_reparse(&entry_meta) {
@@ -1079,16 +1085,23 @@ fn list_directory(
         if !is_dir && !entry_meta.is_file() {
             continue;
         }
+        let size = if is_dir { 0 } else { entry_meta.len() };
         let modified_unix_ms = entry_meta.modified().ok().and_then(system_time_to_unix_ms);
         let modified_unix = modified_unix_ms.map_or(0, |ms| ms / 1000);
         let created_unix_ms = entry_meta.created().ok().and_then(system_time_to_unix_ms);
+        let apk_version = if !is_dir && is_apk_filename(&name) {
+            apk_cache.get_or_extract(&entry_path, size, modified_unix_ms)
+        } else {
+            None
+        };
         entries.push(MobileDirEntry {
             name,
             is_dir,
-            size: if is_dir { 0 } else { entry_meta.len() },
+            size,
             modified_unix,
             modified_unix_ms,
             created_unix_ms,
+            apk_version,
         });
         if entries.len() >= MAX_LIST_ENTRIES {
             break;
@@ -1102,6 +1115,12 @@ fn list_directory(
         path: normalized,
         entries,
     })
+}
+
+fn is_apk_filename(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("apk"))
 }
 
 fn system_time_to_unix_ms(ts: SystemTime) -> Option<i64> {

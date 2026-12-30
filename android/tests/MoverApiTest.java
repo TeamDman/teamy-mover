@@ -35,6 +35,7 @@ public final class MoverApiTest {
         testClipboardHelpers();
         testFileTimestampFormatting();
         testRemoteEntrySorting();
+        testApkVersionParsingAndFormatting();
         testAutoConnectStateMachine();
         testWavingDotGridWaveMath();
         System.out.println("MoverApiTest passed.");
@@ -146,6 +147,81 @@ public final class MoverApiTest {
         assertEquals("beta.apk", byName.get(2).name, "name[2]");
         assertEquals("teamy-mover-android-0.3.1.apk", byName.get(3).name, "name[3]");
         assertEquals("teamy-mover-android-0.3.2-signed.apk", byName.get(4).name, "name[4]");
+    }
+
+    private static void testApkVersionParsingAndFormatting() {
+        TimeZone utc = TimeZone.getTimeZone("UTC");
+        long now = utcMillis(2026, 12, 29, 19, 38, 0);
+
+        ApkVersionInfo mover = ApkVersionInfo.of("app.teamy.mover", "0.3.3", Long.valueOf(7L));
+        if (mover == null || !mover.hasVersion()) {
+            throw new AssertionError("Expected non-null ApkVersionInfo with version");
+        }
+        assertEquals("v0.3.3 (7)", mover.displayBadge(), "mover badge");
+        assertEquals("Version: v0.3.3 (7)\nPackage: app.teamy.mover", mover.formatDialogSummary(), "mover dialog summary");
+
+        ApkVersionInfo alreadyPrefixed = ApkVersionInfo.of("com.example.game", "v0.30", Long.valueOf(30L));
+        assertEquals("v0.30 (30)", alreadyPrefixed.displayBadge(), "v-prefixed badge");
+
+        ApkVersionInfo upperV = ApkVersionInfo.of(null, "V1.2.0", Long.valueOf(12L));
+        assertEquals("v1.2.0 (12)", upperV.displayBadge(), "uppercase V badge");
+        assertEquals("Version: v1.2.0 (12)", upperV.formatDialogSummary(), "version-only dialog summary");
+
+        ApkVersionInfo nameOnly = ApkVersionInfo.of("com.example.beta", "1.0-rc1", null);
+        assertEquals("v1.0-rc1", nameOnly.displayBadge(), "name-only badge");
+
+        ApkVersionInfo codeOnly = ApkVersionInfo.of("com.example.codeonly", "   ", Long.valueOf(42L));
+        assertEquals("code 42", codeOnly.displayBadge(), "code-only badge");
+
+        ApkVersionInfo pkgOnly = ApkVersionInfo.of("com.example.pkgonly", null, null);
+        if (pkgOnly == null || pkgOnly.hasVersion()) {
+            throw new AssertionError("Package-only info must not claim hasVersion()");
+        }
+        assertEquals("", pkgOnly.displayBadge(), "package-only badge");
+        assertEquals("Package: com.example.pkgonly", pkgOnly.formatDialogSummary(), "package-only dialog summary");
+
+        if (ApkVersionInfo.of("  ", "", Long.valueOf(-1L)) != null) {
+            throw new AssertionError("All-empty / negative versionCode must return null");
+        }
+
+        // Field parsing helpers used by ApkVersionInfo.fromJson(...)
+        assertEquals("0.3.3", ApkVersionInfo.parseOptionalString("  0.3.3  "), "parseOptionalString trims");
+        if (ApkVersionInfo.parseOptionalString(null) != null
+                || ApkVersionInfo.parseOptionalString("   ") != null
+                || ApkVersionInfo.parseOptionalString(Integer.valueOf(123)) != null) {
+            throw new AssertionError("parseOptionalString must reject null, blank, and non-string values");
+        }
+        assertEquals("7", String.valueOf(ApkVersionInfo.parseOptionalVersionCode(Integer.valueOf(7))), "parse int code");
+        assertEquals("8589934622",
+                String.valueOf(ApkVersionInfo.parseOptionalVersionCode(Long.valueOf((2L << 32) | 30L))),
+                "parse 64-bit long versionCodeMajor");
+        assertEquals("30", String.valueOf(ApkVersionInfo.parseOptionalVersionCode(" 30 ")), "parse string code");
+        if (ApkVersionInfo.parseOptionalVersionCode(Integer.valueOf(-5)) != null
+                || ApkVersionInfo.parseOptionalVersionCode("abc") != null
+                || ApkVersionInfo.parseOptionalVersionCode(Boolean.TRUE) != null) {
+            throw new AssertionError("parseOptionalVersionCode must reject negative/invalid values");
+        }
+
+        // Row formatting with APK badge prefix
+        assertEquals("v0.30 (30) · 214.0 KiB · 2m ago · 19:36",
+                FileTimestampFormatter.formatFileMeta(
+                        false, 214L * 1024L, now - 120_000L, now, utc, alreadyPrefixed.displayBadge()),
+                "apk file meta with badge");
+        assertEquals("v0.3.3 (7) · 512 B",
+                FileTimestampFormatter.formatFileMeta(false, 512L, 0L, now, utc, mover.displayBadge()),
+                "apk file meta without timestamp");
+        assertEquals("Folder",
+                FileTimestampFormatter.formatFileMeta(true, 0L, 0L, now, utc, mover.displayBadge()),
+                "folder ignores apk badge");
+
+        // RemoteEntry retains ApkVersionInfo through sorting and ignores it on directories.
+        RemoteEntry apkEntry = new RemoteEntry("app-release.apk", false, 214L * 1024L, now - 120_000L, 0L, mover);
+        RemoteEntry dirEntry = new RemoteEntry("builds", true, 0L, now - 300_000L, 0L, mover);
+        assertEquals("v0.3.3 (7)", apkEntry.apkVersionBadge(), "remote apk badge");
+        assertEquals("", dirEntry.apkVersionBadge(), "dir entry clears apk version");
+        List<RemoteEntry> sorted = RemoteEntry.sorted(Arrays.asList(apkEntry, dirEntry), RemoteEntry.SortMode.NEWEST);
+        assertEquals("builds", sorted.get(0).name, "sorted dir first");
+        assertEquals("v0.3.3 (7)", sorted.get(1).apkVersionBadge(), "sorted retains apkVersion");
     }
 
     private static void testAutoConnectStateMachine() {

@@ -20,13 +20,29 @@ final class RemoteEntry {
     final long size;
     final long modifiedUnixMs;
     final long createdUnixMs;
+    final ApkVersionInfo apkVersion;
 
     RemoteEntry(String name, boolean isDir, long size, long modifiedUnixMs, long createdUnixMs) {
+        this(name, isDir, size, modifiedUnixMs, createdUnixMs, null);
+    }
+
+    RemoteEntry(
+            String name,
+            boolean isDir,
+            long size,
+            long modifiedUnixMs,
+            long createdUnixMs,
+            ApkVersionInfo apkVersion) {
         this.name = name == null ? "" : name;
         this.isDir = isDir;
         this.size = Math.max(0L, size);
         this.modifiedUnixMs = Math.max(0L, modifiedUnixMs);
         this.createdUnixMs = Math.max(0L, createdUnixMs);
+        this.apkVersion = isDir ? null : apkVersion;
+    }
+
+    String apkVersionBadge() {
+        return apkVersion == null ? "" : apkVersion.displayBadge();
     }
 
     static RemoteEntry fromJson(JSONObject obj) {
@@ -43,7 +59,8 @@ final class RemoteEntry {
         long createdMs = (!obj.isNull("created_unix_ms") && obj.has("created_unix_ms"))
                 ? Math.max(0L, obj.optLong("created_unix_ms", 0L))
                 : 0L;
-        return new RemoteEntry(name, isDir, size, modifiedMs, createdMs);
+        ApkVersionInfo apkVersion = isDir ? null : ApkVersionInfo.fromJson(obj.optJSONObject("apk_version"));
+        return new RemoteEntry(name, isDir, size, modifiedMs, createdMs, apkVersion);
     }
 
     static List<RemoteEntry> listFromJson(JSONArray array) {

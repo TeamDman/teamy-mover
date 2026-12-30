@@ -1,4 +1,6 @@
 use bytes::Bytes;
+use flate2::Compression;
+use flate2::write::DeflateEncoder;
 use http_body_util::BodyExt;
 use http_body_util::Full;
 use hyper::Method;
@@ -10,6 +12,7 @@ use hyper::header::CONTENT_LENGTH;
 use hyper_util::rt::TokioIo;
 use sha2::Digest;
 use sha2::Sha256;
+use std::io::Write;
 use std::net::Ipv4Addr;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -24,6 +27,7 @@ use teamy_mover::backup::TombstoneScope;
 use teamy_mover::clipboard::MAX_SHARED_CLIPBOARD_TEXT_BYTES;
 use teamy_mover::clipboard::SharedClipboardEntry;
 use teamy_mover::clipboard::SharedClipboardStore;
+use teamy_mover::mobile_serve::ApkVersionInfo;
 use teamy_mover::mobile_serve::LiveMobileServerConfig;
 use teamy_mover::mobile_serve::MobileBackupCheckItem;
 use teamy_mover::mobile_serve::MobileBackupCheckRequest;
@@ -1181,6 +1185,297 @@ async fn mobile_serve_list_includes_timestamps_and_sorts_newest_first() -> eyre:
             entry.name
         );
     }
+
+    cancel.request_cancel("test complete");
+    server_task.await??;
+    Ok(())
+}
+
+fn build_synthetic_axml(package_name: &str, version_name: &str, version_code: u32) -> Vec<u8> {
+    let strings = [
+        "versionCode",
+        "versionName",
+        "http://schemas.android.com/apk/res/android",
+        "manifest",
+        "package",
+        package_name,
+        version_name,
+    ];
+
+    let mut offsets = Vec::with_capacity(strings.len());
+    let mut str_data = Vec::new();
+    for s in strings {
+        offsets.push(u32::try_from(str_data.len()).expect("offset fits"));
+        let units: Vec<u16> = s.encode_utf16().collect();
+        str_data.extend_from_slice(&u16::try_from(units.len()).expect("len fits").to_le_bytes());
+        for unit in units {
+            str_data.extend_from_slice(&unit.to_le_bytes());
+        }
+        str_data.extend_from_slice(&0_u16.to_le_bytes());
+    }
+    while !str_data.len().is_multiple_of(4) {
+        str_data.push(0);
+    }
+
+    let pool_strings_start = 28_u32 + u32::try_from(offsets.len() * 4).expect("fit");
+    let pool_size = pool_strings_start + u32::try_from(str_data.len()).expect("fit");
+    let mut pool = Vec::new();
+    pool.extend_from_slice(&0x0001_u16.to_le_bytes());
+    pool.extend_from_slice(&28_u16.to_le_bytes());
+    pool.extend_from_slice(&pool_size.to_le_bytes());
+    pool.extend_from_slice(&u32::try_from(strings.len()).expect("fit").to_le_bytes());
+    pool.extend_from_slice(&0_u32.to_le_bytes());
+    pool.extend_from_slice(&0_u32.to_le_bytes());
+    pool.extend_from_slice(&pool_strings_start.to_le_bytes());
+    pool.extend_from_slice(&0_u32.to_le_bytes());
+    for offset in offsets {
+        pool.extend_from_slice(&offset.to_le_bytes());
+    }
+    pool.extend_from_slice(&str_data);
+
+    let mut res_map = Vec::new();
+    res_map.extend_from_slice(&0x0180_u16.to_le_bytes());
+    res_map.extend_from_slice(&8_u16.to_le_bytes());
+    res_map.extend_from_slice(&16_u32.to_le_bytes());
+    res_map.extend_from_slice(&0x0101_021b_u32.to_le_bytes());
+    res_map.extend_from_slice(&0x0101_021c_u32.to_le_bytes());
+
+    let attrs: [(i32, i32, i32, u8, u32); 3] = [
+        (2, 0, -1, 0x10, version_code),
+        (2, 1, 6, 0x03, 6),
+        (-1, 4, 5, 0x03, 5),
+    ];
+    let elem_size = 16_u32 + 20_u32 + u32::try_from(attrs.len() * 20).expect("fit");
+    let mut elem = Vec::new();
+    elem.extend_from_slice(&0x0102_u16.to_le_bytes());
+    elem.extend_from_slice(&16_u16.to_le_bytes());
+    elem.extend_from_slice(&elem_size.to_le_bytes());
+    elem.extend_from_slice(&2_u32.to_le_bytes());
+    elem.extend_from_slice(&(-1_i32).to_le_bytes());
+    elem.extend_from_slice(&(-1_i32).to_le_bytes());
+    elem.extend_from_slice(&3_i32.to_le_bytes());
+    elem.extend_from_slice(&20_u16.to_le_bytes());
+    elem.extend_from_slice(&20_u16.to_le_bytes());
+    elem.extend_from_slice(&u16::try_from(attrs.len()).expect("fit").to_le_bytes());
+    elem.extend_from_slice(&0_u16.to_le_bytes());
+    elem.extend_from_slice(&0_u16.to_le_bytes());
+    elem.extend_from_slice(&0_u16.to_le_bytes());
+    for (ns, name, raw_val, data_type, data) in attrs {
+        elem.extend_from_slice(&ns.to_le_bytes());
+        elem.extend_from_slice(&name.to_le_bytes());
+        elem.extend_from_slice(&raw_val.to_le_bytes());
+        elem.extend_from_slice(&8_u16.to_le_bytes());
+        elem.push(0);
+        elem.push(data_type);
+        elem.extend_from_slice(&data.to_le_bytes());
+    }
+
+    let doc_size = 8_u32 + u32::try_from(pool.len() + res_map.len() + elem.len()).expect("fit");
+    let mut manifest = Vec::new();
+    manifest.extend_from_slice(&0x0003_u16.to_le_bytes());
+    manifest.extend_from_slice(&8_u16.to_le_bytes());
+    manifest.extend_from_slice(&doc_size.to_le_bytes());
+    manifest.extend_from_slice(&pool);
+    manifest.extend_from_slice(&res_map);
+    manifest.extend_from_slice(&elem);
+    manifest
+}
+
+fn build_synthetic_apk(package_name: &str, version_name: &str, version_code: u32) -> Vec<u8> {
+    let manifest = build_synthetic_axml(package_name, version_name, version_code);
+    let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(&manifest).expect("deflate write");
+    let compressed = encoder.finish().expect("deflate finish");
+
+    let entry_name = b"AndroidManifest.xml";
+    let name_len = u16::try_from(entry_name.len()).expect("name len fits");
+    let comp_len = u32::try_from(compressed.len()).expect("comp len fits");
+    let uncomp_len = u32::try_from(manifest.len()).expect("uncomp len fits");
+
+    let mut zip = Vec::new();
+    zip.extend_from_slice(&0x0403_4b50_u32.to_le_bytes());
+    zip.extend_from_slice(&20_u16.to_le_bytes());
+    zip.extend_from_slice(&0_u16.to_le_bytes());
+    zip.extend_from_slice(&8_u16.to_le_bytes());
+    zip.extend_from_slice(&0_u16.to_le_bytes());
+    zip.extend_from_slice(&0_u16.to_le_bytes());
+    zip.extend_from_slice(&0_u32.to_le_bytes());
+    zip.extend_from_slice(&comp_len.to_le_bytes());
+    zip.extend_from_slice(&uncomp_len.to_le_bytes());
+    zip.extend_from_slice(&name_len.to_le_bytes());
+    zip.extend_from_slice(&0_u16.to_le_bytes());
+    zip.extend_from_slice(entry_name);
+    zip.extend_from_slice(&compressed);
+
+    let cd_offset = u32::try_from(zip.len()).expect("cd offset fits");
+    let mut cd = Vec::new();
+    cd.extend_from_slice(&0x0201_4b50_u32.to_le_bytes());
+    cd.extend_from_slice(&20_u16.to_le_bytes());
+    cd.extend_from_slice(&20_u16.to_le_bytes());
+    cd.extend_from_slice(&0_u16.to_le_bytes());
+    cd.extend_from_slice(&8_u16.to_le_bytes());
+    cd.extend_from_slice(&0_u16.to_le_bytes());
+    cd.extend_from_slice(&0_u16.to_le_bytes());
+    cd.extend_from_slice(&0_u32.to_le_bytes());
+    cd.extend_from_slice(&comp_len.to_le_bytes());
+    cd.extend_from_slice(&uncomp_len.to_le_bytes());
+    cd.extend_from_slice(&name_len.to_le_bytes());
+    cd.extend_from_slice(&0_u16.to_le_bytes());
+    cd.extend_from_slice(&0_u16.to_le_bytes());
+    cd.extend_from_slice(&0_u16.to_le_bytes());
+    cd.extend_from_slice(&0_u16.to_le_bytes());
+    cd.extend_from_slice(&0_u32.to_le_bytes());
+    cd.extend_from_slice(&0_u32.to_le_bytes());
+    cd.extend_from_slice(entry_name);
+
+    let cd_size = u32::try_from(cd.len()).expect("cd size fits");
+    zip.extend_from_slice(&cd);
+    zip.extend_from_slice(&0x0605_4b50_u32.to_le_bytes());
+    zip.extend_from_slice(&0_u16.to_le_bytes());
+    zip.extend_from_slice(&0_u16.to_le_bytes());
+    zip.extend_from_slice(&1_u16.to_le_bytes());
+    zip.extend_from_slice(&1_u16.to_le_bytes());
+    zip.extend_from_slice(&cd_size.to_le_bytes());
+    zip.extend_from_slice(&cd_offset.to_le_bytes());
+    zip.extend_from_slice(&0_u16.to_le_bytes());
+    zip
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "End-to-end HTTP APK listing test exercises extraction, graceful fallback on corrupt APKs, cache hit, and in-place rebuild invalidation"
+)]
+#[tokio::test]
+async fn mobile_serve_list_extracts_apk_version_and_updates_when_modified() -> eyre::Result<()> {
+    let tmp = TempDir::new()?;
+    let inbox_dir = tmp.path().join("inbox");
+    let share_dir = tmp.path().join("apks");
+    std::fs::create_dir_all(&inbox_dir)?;
+    std::fs::create_dir_all(&share_dir)?;
+
+    let apk_path = share_dir.join("app-release.apk");
+    let apk_v1 = build_synthetic_apk("app.teamy.mover", "0.3.2", 6);
+    write_file_with_modified_ms(&apk_path, &apk_v1, 1_760_000_100_000)?;
+    write_file_with_modified_ms(
+        &share_dir.join("corrupt.apk"),
+        b"definitely-not-a-valid-apk",
+        1_760_000_050_000,
+    )?;
+    write_file_with_modified_ms(
+        &share_dir.join("readme.txt"),
+        b"plain text",
+        1_760_000_020_000,
+    )?;
+
+    let mut token_bytes = [0_u8; 64];
+    token_bytes.copy_from_slice(TEST_TOKEN.as_bytes());
+    let config = MobileServerConfig::new_for_test(
+        "APK Version Desktop".to_owned(),
+        0,
+        64 * 1024,
+        token_bytes,
+        vec![
+            MobileShareRoot::open(
+                "inbox".to_owned(),
+                Some("Inbox".to_owned()),
+                &inbox_dir,
+                true,
+            )?,
+            MobileShareRoot::open(
+                "share-1".to_owned(),
+                Some("APKs".to_owned()),
+                &share_dir,
+                false,
+            )?,
+        ],
+    )?;
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let addr = listener.local_addr()?;
+    let cancel = CancellationToken::new();
+    let server_cancel = cancel.clone();
+    let server_task = tokio::spawn(async move {
+        server_cancel
+            .with_async_scope(|scope| async move {
+                serve_on_listener(listener, Arc::new(config), &scope).await
+            })
+            .await
+    });
+
+    // 1. Initial list extracts apk_version for valid APK, degrades to None for corrupt APK & txt.
+    let (status, bytes) = send_request(
+        addr,
+        Method::GET,
+        "/v1/list?root=share-1",
+        Some(TEST_TOKEN),
+        None,
+        Vec::new(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let raw_json = std::str::from_utf8(&bytes)?;
+    assert_eq!(
+        raw_json.matches("\"apk_version\"").count(),
+        1,
+        "apk_version should be serialized only for the valid APK entry"
+    );
+
+    let listing: MobileListResponse = facet_json::from_slice(&bytes)?;
+    assert_eq!(listing.entries.len(), 3);
+    assert_eq!(listing.entries[0].name, "app-release.apk");
+    assert_eq!(
+        listing.entries[0].apk_version,
+        Some(ApkVersionInfo {
+            package_name: Some("app.teamy.mover".to_owned()),
+            version_name: Some("0.3.2".to_owned()),
+            version_code: Some(6),
+        })
+    );
+    assert_eq!(listing.entries[1].name, "corrupt.apk");
+    assert_eq!(listing.entries[1].apk_version, None);
+    assert_eq!(listing.entries[2].name, "readme.txt");
+    assert_eq!(listing.entries[2].apk_version, None);
+
+    // 2. Repeated browse hits cache cleanly.
+    let (status, cached_bytes) = send_request(
+        addr,
+        Method::GET,
+        "/v1/list?root=share-1",
+        Some(TEST_TOKEN),
+        None,
+        Vec::new(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let cached_listing: MobileListResponse = facet_json::from_slice(&cached_bytes)?;
+    assert_eq!(
+        cached_listing.entries[0].apk_version,
+        listing.entries[0].apk_version
+    );
+
+    // 3. Rebuilding app-release.apk in place immediately reflects updated versionName & versionCode.
+    let apk_v2 = build_synthetic_apk("app.teamy.mover", "0.3.3", 7);
+    write_file_with_modified_ms(&apk_path, &apk_v2, 1_760_000_200_000)?;
+    let (status, updated_bytes) = send_request(
+        addr,
+        Method::GET,
+        "/v1/list?root=share-1",
+        Some(TEST_TOKEN),
+        None,
+        Vec::new(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let updated_listing: MobileListResponse = facet_json::from_slice(&updated_bytes)?;
+    assert_eq!(updated_listing.entries[0].name, "app-release.apk");
+    assert_eq!(
+        updated_listing.entries[0].apk_version,
+        Some(ApkVersionInfo {
+            package_name: Some("app.teamy.mover".to_owned()),
+            version_name: Some("0.3.3".to_owned()),
+            version_code: Some(7),
+        })
+    );
 
     cancel.request_cancel("test complete");
     server_task.await??;
